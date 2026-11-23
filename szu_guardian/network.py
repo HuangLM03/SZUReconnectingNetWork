@@ -24,7 +24,7 @@ from .connectivity import (
 )
 from .direct_network import DirectNetworkError, DirectRoute
 from .models import AppConfig, ZONE_AUTO, ZONE_DORMITORY, ZONE_OFFICE
-from .srun import SrunClient
+from .srun import SrunClient, _is_permanent_auth_rejection
 
 
 DORMITORY_LOGIN_URL = "http://172.30.255.42:801/eportal/portal/login/"
@@ -292,7 +292,10 @@ class NetworkClient:
         message = str(payload.get("msg", "")).strip()
         # result 是唯一成功依据；错误消息中出现“成功”不能覆盖失败字段。
         if payload.get("result") not in (1, "1", True):
-            raise AuthenticationRejected(message or "宿舍区认证失败，请检查账号和密码")
+            detail = message or "宿舍区认证未完成"
+            if _is_permanent_auth_rejection(detail):
+                raise AuthenticationRejected(detail)
+            raise PortalUnavailable(detail)
         return AuthEvidence(AuthStatus.ACCEPTED, message or "宿舍区认证成功")
 
     def _login_teaching(self, config: AppConfig) -> AuthEvidence:

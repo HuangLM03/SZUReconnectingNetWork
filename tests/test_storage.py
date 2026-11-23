@@ -76,6 +76,7 @@ class ConfigStoreTests(unittest.TestCase):
                 username="123456",
                 password="very-private-password",
                 interval_minutes=3,
+                shadowrocket_recovery=True,
             )
 
             store.save(original)
@@ -88,6 +89,7 @@ class ConfigStoreTests(unittest.TestCase):
             self.assertEqual(restored.password, original.password)
             self.assertEqual(restored.username, original.username)
             self.assertEqual(restored.interval_minutes, 3)
+            self.assertTrue(restored.shadowrocket_recovery)
 
     def test_load_tolerates_missing_keychain_entry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -112,6 +114,7 @@ class ConfigStoreTests(unittest.TestCase):
                 KeychainBackend(fake_security_runner([])),
             )
             self.assertEqual(store.load().username, "")
+            self.assertFalse(store.load().shadowrocket_recovery)
 
 
 def fake_dpapi_pair():

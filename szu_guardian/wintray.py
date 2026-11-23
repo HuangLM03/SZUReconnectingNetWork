@@ -11,6 +11,7 @@ import threading
 import pystray
 from PIL import Image, ImageDraw
 
+from . import __version__
 from .service import GuardianService
 
 
@@ -134,7 +135,7 @@ class GuardianTrayApp:
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        self.service.local_log.write("程序已启动（Windows 托盘模式）")
+        self.service.local_log.write(f"程序已启动（Windows 托盘模式，版本 {__version__}）")
         self._poller.start()
         threading.Timer(0.2, self.service.handle_initial_start).start()
         self.icon.run()  # 阻塞直到 icon.stop()

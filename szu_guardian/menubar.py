@@ -6,6 +6,7 @@ import subprocess
 
 import rumps
 
+from . import __version__
 from .service import GuardianService
 
 
@@ -78,7 +79,7 @@ class GuardianMenuBarApp(rumps.App):
 
         self.event_timer = rumps.Timer(self._on_tick, 0.5)
         self.event_timer.start()
-        self.service.local_log.write("程序已启动（macOS 菜单栏模式）")
+        self.service.local_log.write(f"程序已启动（macOS 菜单栏模式，版本 {__version__}）")
         rumps.Timer(self._handle_initial_start, 0.2).start()
 
     # ------------------------------------------------------------------

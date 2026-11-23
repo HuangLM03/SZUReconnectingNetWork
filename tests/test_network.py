@@ -183,11 +183,24 @@ class NetworkClientTests(unittest.TestCase):
             "http://172.30.255.42:801/eportal/portal/login/"
         )
         client.portal_session.get.return_value.text = (
-            'jsonpReturn({"result":0,"msg":"认证未成功 unsuccessful"});'
+            'jsonpReturn({"result":0,"msg":"密码错误"});'
         )
         client.portal_session.get.return_value.raise_for_status.return_value = None
 
         with self.assertRaises(AuthenticationRejected):
+            client._login_dormitory(config(zone=ZONE_DORMITORY))
+
+    def test_dormitory_timeout_is_not_permanent_rejection(self):
+        client = NetworkClient(portal_session=Mock(), session=Mock())
+        client.portal_session.get.return_value.url = (
+            "http://172.30.255.42:801/eportal/portal/login/"
+        )
+        client.portal_session.get.return_value.text = (
+            'jsonpReturn({"result":0,"msg":"BAS respond timeout"});'
+        )
+        client.portal_session.get.return_value.raise_for_status.return_value = None
+
+        with self.assertRaises(PortalUnavailable):
             client._login_dormitory(config(zone=ZONE_DORMITORY))
 
     def test_dormitory_accepts_result_one_not_success_text(self):

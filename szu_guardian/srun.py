@@ -131,6 +131,44 @@ class SrunLoginResult:
     rejected: bool = False
 
 
+_TRANSIENT_AUTH_FAILURES = (
+    "timeout",
+    "timed out",
+    "超时",
+    "temporarily unavailable",
+    "server busy",
+    "bas respond",
+)
+_PERMANENT_AUTH_FAILURES = (
+    "authentication fail",
+    "wrong password",
+    "invalid password",
+    "password error",
+    "user not found",
+    "account disabled",
+    "account locked",
+    "forbidden",
+    "denied",
+    "密码",
+    "账号不存在",
+    "用户不存在",
+    "账号已锁定",
+    "账号已禁用",
+    "欠费",
+    "余额不足",
+    "流量用尽",
+    "套餐",
+)
+
+
+def _is_permanent_auth_rejection(message: str) -> bool:
+    """BAS/服务器超时不是账号拒绝，未知协议错误也不能冒充实锤。"""
+    normalized = message.strip().casefold()
+    if any(marker in normalized for marker in _TRANSIENT_AUTH_FAILURES):
+        return False
+    return any(marker in normalized for marker in _PERMANENT_AUTH_FAILURES)
+
+
 class SrunClient:
     def __init__(
         self,
@@ -307,4 +345,9 @@ class SrunClient:
             or portal_data.get("res")
             or "认证失败"
         )
-        return SrunLoginResult(False, message, client_ip, rejected=True)
+        return SrunLoginResult(
+            False,
+            message,
+            client_ip,
+            rejected=_is_permanent_auth_rejection(message),
+        )

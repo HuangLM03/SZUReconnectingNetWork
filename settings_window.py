@@ -65,7 +65,7 @@ class SettingsWindow:
 
         self.root = tk.Tk()
         self.root.title("SZU 网络守护 · 设置")
-        self.root.geometry("620x520")
+        self.root.geometry("620x570")
         self.root.minsize(560, 480)
         self.root.configure(bg=COLORS["background"])
         self.root.protocol("WM_DELETE_WINDOW", self._close)
@@ -82,6 +82,9 @@ class SettingsWindow:
         )
         self.start_on_launch_var = tk.BooleanVar(value=self.config.start_on_launch)
         self.direct_mode_var = tk.BooleanVar(value=self.config.direct_mode)
+        self.shadowrocket_recovery_var = tk.BooleanVar(
+            value=self.config.shadowrocket_recovery
+        )
         self.password_visible = False
 
         self._configure_styles()
@@ -266,6 +269,12 @@ class SettingsWindow:
         ttk.Checkbutton(
             options, text="检测和认证强制直连（推荐）", variable=self.direct_mode_var
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        if sys.platform == "darwin":
+            ttk.Checkbutton(
+                options,
+                text="Shadowrocket DNS 持续异常时自动重建连接（会短暂断网）",
+                variable=self.shadowrocket_recovery_var,
+            ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", pady=(2, 10))
@@ -317,6 +326,7 @@ class SettingsWindow:
             start_on_launch=self.start_on_launch_var.get(),
             direct_mode=self.direct_mode_var.get(),
             wifi_ssid=self.wifi_ssid_var.get(),
+            shadowrocket_recovery=self.shadowrocket_recovery_var.get(),
         )
 
     def _save(self) -> None:

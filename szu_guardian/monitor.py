@@ -16,6 +16,11 @@ RECOVERY_SETTLE_SECONDS = 5
 RECOVERY_ATTEMPTS = 2
 RECOVERY_RETRY_DELAY = 15
 AUTH_DEADLOCK_ESCALATE_AFTER = 6
+# 仅在用户启用后处理「直连在线 + Shadowrocket DNS 全部失败」。
+# 连续 3 轮（约 10 分钟）才重建一次，失败/成功后冷却 30 分钟。
+SHADOWROCKET_DNS_ESCALATE_AFTER = 3
+SHADOWROCKET_RECOVERY_SETTLE_SECONDS = 5
+SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS = 30 * 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +61,9 @@ class MonitorController:
         self._generation = 0
         self._auth_deadlock = 0
         self._deadlock_context: tuple[object, ...] | None = None
+        self._shadowrocket_dns_failures = 0
+        self._shadowrocket_context: tuple[object, ...] | None = None
+        self._last_shadowrocket_restart: float | None = None
 
     @property
     def running(self) -> bool:
@@ -81,6 +89,9 @@ class MonitorController:
             self._context = context
             self._auth_deadlock = 0
             self._deadlock_context = None
+            self._shadowrocket_dns_failures = 0
+            self._shadowrocket_context = None
+            self._last_shadowrocket_restart = None
             self._thread = threading.Thread(
                 target=self._run_loop,
                 args=(context,),
@@ -126,6 +137,7 @@ class MonitorController:
                     break
 
                 result = self._handle_auth_deadlock(context, config, result)
+                result = self._handle_shadowrocket_dns_deadlock(context, config, result)
                 if context.stop_event.is_set():
                     break
                 self._emit(context, self._result_event(result))
@@ -368,6 +380,106 @@ class MonitorController:
                 ),
             )
         return self._merge_results(result, verified)
+
+    def _handle_shadowrocket_dns_deadlock(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+    ) -> ConnectionResult:
+        """只在明确的 Shadowrocket DNS 僵局中重建 VPN，不替代公网验证。"""
+        direct = result.direct_report
+        system = result.system_report
+        wedged = bool(
+            config.shadowrocket_recovery
+            and config.direct_mode
+            and result.status == InternetStatus.DEGRADED
+            and direct
+            and direct.status == InternetStatus.ONLINE
+            and system
+            and system.status == InternetStatus.UNKNOWN
+            and system.only_dns_errors
+        )
+        fingerprint = (
+            config.shadowrocket_recovery,
+            config.direct_mode,
+            direct.interface if direct else "",
+            direct.source_ip if direct else "",
+        )
+        if fingerprint != self._shadowrocket_context:
+            self._shadowrocket_context = fingerprint
+            self._shadowrocket_dns_failures = 0
+        if not wedged or context.stop_event.is_set():
+            self._shadowrocket_dns_failures = 0
+            return result
+
+        self._shadowrocket_dns_failures += 1
+        if self._shadowrocket_dns_failures < SHADOWROCKET_DNS_ESCALATE_AFTER:
+            return result
+
+        now = time.monotonic()
+        if self._last_shadowrocket_restart is not None:
+            elapsed = now - self._last_shadowrocket_restart
+            if elapsed < SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS:
+                remaining = round(
+                    (SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS - elapsed) / 60
+                )
+                return replace(
+                    result,
+                    message=result.message
+                    + f"；Shadowrocket 重建冷却中，约 {remaining} 分钟后才允许再次尝试",
+                )
+        self._last_shadowrocket_restart = now
+        self._shadowrocket_dns_failures = 0
+
+        self._emit(
+            context,
+            MonitorEvent(
+                "reconnecting",
+                "物理直连正常，但系统 DNS 已连续失败；正在停止并重新启动 "
+                "Shadowrocket 网络扩展，VPN 流量会短暂中断…",
+                "warning",
+            ),
+        )
+        from .vpn import restart_shadowrocket
+
+        restarted = restart_shadowrocket(
+            sleeper=lambda seconds: self._pause(context, seconds)
+        )
+        if not restarted.restarted:
+            return replace(
+                result,
+                message=result.message + f"；{restarted.message}，30 分钟内不再自动重建",
+            )
+        if context.stop_event.is_set():
+            return result
+
+        self._emit(
+            context,
+            MonitorEvent(
+                "reconnecting",
+                "Shadowrocket 网络扩展已重建，等待路由和 DNS 就绪后重新验证…",
+                "warning",
+            ),
+        )
+        self._pause(context, SHADOWROCKET_RECOVERY_SETTLE_SECONDS)
+        if context.stop_event.is_set():
+            return result
+        try:
+            # 物理校园链路未变化，只重新检测；不重复认证或重置 Wi-Fi。
+            verified = self.client_factory().check_connection(config)
+        except Exception as exc:
+            return replace(
+                result,
+                message=f"Shadowrocket 已重建，但公网复查异常：{self._brief_error(exc)}",
+            )
+        final = self._merge_results(result, verified)
+        if not final.connected:
+            final = replace(
+                final,
+                message=final.message + "；Shadowrocket 已重建，但系统路径仍未恢复",
+            )
+        return final
 
     @staticmethod
     def _result_event(result: ConnectionResult) -> MonitorEvent:

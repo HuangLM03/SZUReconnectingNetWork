@@ -1,7 +1,13 @@
 import unittest
 from unittest.mock import Mock
 
-from szu_guardian.srun import SrunClient, hmac_md5, srun_base64, xencode
+from szu_guardian.srun import (
+    SrunClient,
+    _is_permanent_auth_rejection,
+    hmac_md5,
+    srun_base64,
+    xencode,
+)
 
 
 def response(text, url="https://net.szu.edu.cn/"):
@@ -113,7 +119,33 @@ class SrunClientTests(unittest.TestCase):
             ]
             result = SrunClient("user", "password", session=session).login()
             self.assertFalse(result.success)
-            self.assertTrue(result.rejected)
+            self.assertFalse(result.rejected)  # 矛盾协议字段不是明确的账号拒绝
+
+    def test_bas_timeout_is_transient_not_permanent_rejection(self):
+        self.assertFalse(
+            _is_permanent_auth_rejection("AUTH failed, BAS respond timeout.")
+        )
+        self.assertFalse(_is_permanent_auth_rejection("服务器繁忙，请稍后重试"))
+        self.assertFalse(_is_permanent_auth_rejection("failure"))
+
+    def test_explicit_account_or_password_rejection_is_permanent(self):
+        self.assertTrue(_is_permanent_auth_rejection("Authentication fail"))
+        self.assertTrue(_is_permanent_auth_rejection("密码错误"))
+        self.assertTrue(_is_permanent_auth_rejection("账号已锁定"))
+
+    def test_bas_timeout_login_result_does_not_request_long_backoff(self):
+        session = Mock()
+        session.headers = {}
+        session.get.side_effect = [
+            response('<meta content="0;url=/srun_portal_pc?ac_id=1">'),
+            response('_({"challenge":"abc123","client_ip":"172.30.1.2","error":"ok","res":"ok"})'),
+            response('_({"error":"failure","error_msg":"AUTH failed, BAS respond timeout."})'),
+        ]
+
+        result = SrunClient("user", "password", session=session).login()
+
+        self.assertFalse(result.success)
+        self.assertFalse(result.rejected)
 
     def test_challenge_ip_must_match_direct_adapter(self):
         session = Mock()

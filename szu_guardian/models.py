@@ -19,6 +19,7 @@ class AppConfig:
     start_on_launch: bool = True
     direct_mode: bool = True
     wifi_ssid: str = ""
+    shadowrocket_recovery: bool = False
 
     def validate(self) -> None:
         self.username = self.username.strip()

@@ -316,6 +316,7 @@ class ConfigStore:
                 start_on_launch=bool(payload.get("start_on_launch", True)),
                 direct_mode=bool(payload.get("direct_mode", True)),
                 wifi_ssid=str(payload.get("wifi_ssid", "")),
+                shadowrocket_recovery=bool(payload.get("shadowrocket_recovery", False)),
             )
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return AppConfig()

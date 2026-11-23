@@ -6,7 +6,9 @@ import requests
 
 from szu_guardian.connectivity import (
     InternetStatus,
+    PathReport,
     ProbeSpec,
+    ProbeResult,
     check_path,
     run_probe,
 )
@@ -114,6 +116,29 @@ class StrictProbeTests(unittest.TestCase):
 
 
 class PathAggregationTests(unittest.TestCase):
+    def test_dns_error_is_structured_not_inferred_from_display_message(self):
+        session = Mock()
+        session.get.side_effect = requests.exceptions.ConnectionError(
+            "Failed to resolve 'www.baidu.com' (NameResolutionError)"
+        )
+
+        report = check_path(session, "system")
+
+        self.assertTrue(report.only_dns_errors)
+        self.assertTrue(all(probe.error_kind == "dns" for probe in report.probes))
+
+    def test_mixed_dns_and_timeout_is_not_pure_dns_deadlock(self):
+        value = PathReport(
+            path="system",
+            status=InternetStatus.UNKNOWN,
+            probes=(
+                ProbeResult("A", "https://a.test", False, "dns", error_kind="dns"),
+                ProbeResult("B", "https://b.test", False, "timeout", error_kind="timeout"),
+            ),
+            latency_ms=1,
+        )
+        self.assertFalse(value.only_dns_errors)
+
     def test_two_independent_successes_are_required(self):
         session = Mock()
         session.get.side_effect = [
