@@ -167,7 +167,7 @@ class MonitorController:
                     context,
                     MonitorEvent(
                         "waiting",
-                        f"上次结论：{result.message}；下次检测将在 {retry_text} 内进行，"
+                        f"上次结论：{result.message}；下次检测将在 {retry_text}内进行，"
                         "物理网卡或 IP 变化会立即唤醒",
                     ),
                 )
