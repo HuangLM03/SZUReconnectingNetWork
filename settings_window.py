@@ -272,7 +272,7 @@ class SettingsWindow:
         if sys.platform == "darwin":
             ttk.Checkbutton(
                 options,
-                text="Shadowrocket DNS 持续异常时自动重建连接（会短暂断网）",
+                text="Shadowrocket 传输持续异常时自动重建连接（会短暂断网）",
                 variable=self.shadowrocket_recovery_var,
             ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 

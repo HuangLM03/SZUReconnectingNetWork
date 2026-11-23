@@ -109,11 +109,11 @@ class PathReport:
         return sum(probe.success for probe in self.probes)
 
     @property
-    def only_dns_errors(self) -> bool:
-        """所有探针都因 DNS 解析失败，而不是超时、TLS 或 HTTP 拦截。"""
-        return bool(self.probes) and all(
-            not probe.success and probe.error_kind == "dns"
-            for probe in self.probes
+    def only_transport_errors(self) -> bool:
+        """所有探针都在传输层失败；HTTP 拦截/错误页不属于这一类。"""
+        transport_errors = {"dns", "proxy", "tls", "timeout", "connection"}
+        return bool(self.probes) and self.succeeded == 0 and all(
+            probe.error_kind in transport_errors for probe in self.probes
         )
 
     def diagnostic(self) -> str:
@@ -257,7 +257,16 @@ def check_path(
     probes: Iterable[ProbeSpec] = PUBLIC_PROBES,
 ) -> PathReport:
     started = time.perf_counter()
-    results = tuple(run_probe(session, spec) for spec in probes)
+    specs = tuple(probes)
+    results: list[ProbeResult] = []
+    for index, spec in enumerate(specs):
+        results.append(run_probe(session, spec))
+        succeeded = sum(result.success for result in results)
+        remaining = len(specs) - index - 1
+        # 结论已定就提前结束：成功数够了，或剩余探针即使全过也凑不够
+        # REQUIRED_SUCCESSES。避免故障周期里排队更多十秒级超时探针。
+        if succeeded >= REQUIRED_SUCCESSES or succeeded + remaining < REQUIRED_SUCCESSES:
+            break
     succeeded = sum(result.success for result in results)
     if succeeded >= REQUIRED_SUCCESSES:
         status = InternetStatus.ONLINE

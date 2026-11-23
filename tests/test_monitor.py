@@ -1,4 +1,5 @@
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -206,6 +207,11 @@ class DeadlockTests(unittest.TestCase):
 
 def shadowrocket_wedge(*, error_kind="dns"):
     direct = path_report(InternetStatus.ONLINE)
+    kinds = (
+        error_kind
+        if isinstance(error_kind, (tuple, list))
+        else (error_kind, error_kind, error_kind)
+    )
     system = PathReport(
         path="system",
         status=InternetStatus.UNKNOWN,
@@ -215,9 +221,9 @@ def shadowrocket_wedge(*, error_kind="dns"):
                 f"https://{name.lower()}.test",
                 False,
                 error_kind,
-                error_kind=error_kind,
+                error_kind=kind,
             )
-            for name in ("Apple", "Baidu", "Taobao")
+            for name, kind in zip(("Apple", "Baidu", "Taobao"), kinds)
         ),
         latency_ms=10,
     )
@@ -241,7 +247,7 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
     def test_feature_is_opt_in(self):
         with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
             for _ in range(3):
-                self.controller._handle_shadowrocket_dns_deadlock(
+                self.controller._handle_shadowrocket_transport_deadlock(
                     self.context, config(), shadowrocket_wedge()
                 )
         restart.assert_not_called()
@@ -258,7 +264,7 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
             restart.return_value.restarted = True
             restart.return_value.message = "已重建"
             for _ in range(3):
-                final = self.controller._handle_shadowrocket_dns_deadlock(
+                final = self.controller._handle_shadowrocket_transport_deadlock(
                     self.context,
                     config(shadowrocket_recovery=True),
                     shadowrocket_wedge(),
@@ -270,16 +276,53 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
         self.assertTrue(final.connected)
         self.assertTrue(final.recovered)
 
-    def test_timeout_or_tls_failure_does_not_restart_vpn(self):
+    def test_http_response_failure_does_not_restart_vpn(self):
         with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            for kind in ("timeout", "tls"):
-                for _ in range(3):
-                    self.controller._handle_shadowrocket_dns_deadlock(
-                        self.context,
-                        config(shadowrocket_recovery=True),
-                        shadowrocket_wedge(error_kind=kind),
-                    )
+            for _ in range(3):
+                self.controller._handle_shadowrocket_transport_deadlock(
+                    self.context,
+                    config(shadowrocket_recovery=True),
+                    shadowrocket_wedge(error_kind="response"),
+                )
         restart.assert_not_called()
+
+    def test_mixed_proxy_tls_and_timeout_failures_can_restart_vpn(self):
+        client = Mock()
+        client.check_connection.return_value = result(InternetStatus.ONLINE)
+        self.controller.client_factory = Mock(return_value=client)
+
+        with (
+            patch("szu_guardian.vpn.restart_shadowrocket") as restart,
+            patch("szu_guardian.monitor.SHADOWROCKET_RECOVERY_SETTLE_SECONDS", 0),
+        ):
+            restart.return_value.restarted = True
+            restart.return_value.message = "已重建"
+            for _ in range(3):
+                final = self.controller._handle_shadowrocket_transport_deadlock(
+                    self.context,
+                    config(shadowrocket_recovery=True),
+                    shadowrocket_wedge(error_kind=("tls", "proxy", "timeout")),
+                )
+
+        restart.assert_called_once()
+        self.assertTrue(final.connected)
+
+    def test_transport_wedge_uses_fast_retry_except_during_cooldown(self):
+        current = shadowrocket_wedge(error_kind=("tls", "proxy", "timeout"))
+        self.controller._shadowrocket_transport_failures = 1
+        self.assertEqual(
+            self.controller._next_wait_seconds(
+                config(shadowrocket_recovery=True), current
+            ),
+            20,
+        )
+        self.controller._last_shadowrocket_restart = time.monotonic()
+        self.assertEqual(
+            self.controller._next_wait_seconds(
+                config(shadowrocket_recovery=True), current
+            ),
+            5 * 60,
+        )
 
     def test_failed_restart_stays_offline_and_obeys_cooldown(self):
         client = Mock()
@@ -288,7 +331,7 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
             restart.return_value.restarted = False
             restart.return_value.message = "启动失败"
             for _ in range(6):
-                final = self.controller._handle_shadowrocket_dns_deadlock(
+                final = self.controller._handle_shadowrocket_transport_deadlock(
                     self.context,
                     config(shadowrocket_recovery=True),
                     shadowrocket_wedge(),
@@ -309,7 +352,7 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
                 restart.return_value,
             )[1]
             for _ in range(3):
-                final = self.controller._handle_shadowrocket_dns_deadlock(
+                final = self.controller._handle_shadowrocket_transport_deadlock(
                     self.context,
                     config(shadowrocket_recovery=True),
                     shadowrocket_wedge(),
@@ -317,6 +360,56 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
 
         self.controller.client_factory.assert_not_called()
         self.assertFalse(final.connected)
+
+
+class NetworkEnvironmentWatchTests(unittest.TestCase):
+    def test_ip_change_interrupts_long_wait_immediately(self):
+        events = []
+        fingerprints = iter([(("en0", "172.28.1.2"),), ()])
+        controller = MonitorController(
+            lambda event: events.append(event),
+            config,
+            environment_provider=lambda: next(fingerprints),
+        )
+        context = _RunContext(1)
+        context.wake_event.wait = Mock(return_value=False)
+
+        controller._wait_between_cycles(context, 30 * 60)
+
+        context.wake_event.wait.assert_called_once()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].state, "checking")
+        self.assertIn("立即重新检测", events[0].message)
+
+    def test_unchanged_environment_does_not_spin_or_emit(self):
+        events = []
+        controller = MonitorController(
+            lambda event: events.append(event),
+            config,
+            environment_provider=lambda: (("en0", "172.28.1.2"),),
+        )
+        context = _RunContext(1)
+
+        def finish_wait(_timeout):
+            context.stop_event.set()
+            return False
+
+        context.wake_event.wait = Mock(side_effect=finish_wait)
+        controller._wait_between_cycles(context, 30 * 60)
+        self.assertEqual(events, [])
+
+    def test_manual_check_still_wakes_without_polling_interface(self):
+        provider = Mock(return_value=(("en0", "172.28.1.2"),))
+        controller = MonitorController(
+            lambda _event: None, config, environment_provider=provider
+        )
+        context = _RunContext(1)
+        context.wake_event.wait = Mock(return_value=True)
+
+        controller._wait_between_cycles(context, 30 * 60)
+
+        provider.assert_called_once()  # 只取基线，没有再枚举接口
+        context.wake_event.wait.assert_called_once()
 
 
 class LifecycleTests(unittest.TestCase):

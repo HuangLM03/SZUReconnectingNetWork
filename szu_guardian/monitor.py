@@ -12,15 +12,28 @@ from .network import AuthStatus, ConnectionResult, NetworkClient
 
 FAILED_CYCLE_RETRY_MINUTES = 5
 AUTH_REJECTED_RETRY_MINUTES = 30
+NETWORK_ENVIRONMENT_POLL_SECONDS = 2.0
 RECOVERY_SETTLE_SECONDS = 5
 RECOVERY_ATTEMPTS = 2
 RECOVERY_RETRY_DELAY = 15
 AUTH_DEADLOCK_ESCALATE_AFTER = 6
-# 仅在用户启用后处理「直连在线 + Shadowrocket DNS 全部失败」。
-# 连续 3 轮（约 10 分钟）才重建一次，失败/成功后冷却 30 分钟。
-SHADOWROCKET_DNS_ESCALATE_AFTER = 3
+# 仅在用户启用后处理「直连在线 + Shadowrocket 系统传输全部失败」。
+# 连续 3 轮才重建；前两轮间隔 20 秒，避免故障后继续等待 5 分钟。
+SHADOWROCKET_TRANSPORT_ESCALATE_AFTER = 3
+SHADOWROCKET_TRANSPORT_RETRY_SECONDS = 20
 SHADOWROCKET_RECOVERY_SETTLE_SECONDS = 5
 SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS = 30 * 60
+
+
+def network_environment_fingerprint() -> tuple[tuple[str, str], ...]:
+    """轻量读取物理接口/IP，不做 DNS 或公网请求。"""
+    from .direct_network import discover_adapter_configs
+
+    try:
+        configs = discover_adapter_configs()
+    except Exception:
+        return ()
+    return tuple(sorted((config.interface, config.source_ip) for config in configs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,10 +63,12 @@ class MonitorController:
         event_callback: Callable[[MonitorEvent], None],
         config_provider: Callable[[], AppConfig],
         client_factory: Callable[[], NetworkClient] = NetworkClient,
+        environment_provider: Callable[[], tuple[tuple[str, str], ...]] = network_environment_fingerprint,
     ):
         self.event_callback = event_callback
         self.config_provider = config_provider
         self.client_factory = client_factory
+        self.environment_provider = environment_provider
         self._thread: threading.Thread | None = None
         self._context: _RunContext | None = None
         self._lock = threading.Lock()
@@ -61,7 +76,7 @@ class MonitorController:
         self._generation = 0
         self._auth_deadlock = 0
         self._deadlock_context: tuple[object, ...] | None = None
-        self._shadowrocket_dns_failures = 0
+        self._shadowrocket_transport_failures = 0
         self._shadowrocket_context: tuple[object, ...] | None = None
         self._last_shadowrocket_restart: float | None = None
 
@@ -89,7 +104,7 @@ class MonitorController:
             self._context = context
             self._auth_deadlock = 0
             self._deadlock_context = None
-            self._shadowrocket_dns_failures = 0
+            self._shadowrocket_transport_failures = 0
             self._shadowrocket_context = None
             self._last_shadowrocket_restart = None
             self._thread = threading.Thread(
@@ -137,31 +152,26 @@ class MonitorController:
                     break
 
                 result = self._handle_auth_deadlock(context, config, result)
-                result = self._handle_shadowrocket_dns_deadlock(context, config, result)
+                result = self._handle_shadowrocket_transport_deadlock(context, config, result)
                 if context.stop_event.is_set():
                     break
                 self._emit(context, self._result_event(result))
 
-                if result.connected:
-                    wait_minutes = config.interval_minutes
-                elif result.auth_status == AuthStatus.REJECTED:
-                    wait_minutes = max(
-                        config.interval_minutes,
-                        AUTH_REJECTED_RETRY_MINUTES,
-                    )
-                else:
-                    wait_minutes = min(
-                        config.interval_minutes,
-                        FAILED_CYCLE_RETRY_MINUTES,
-                    )
+                wait_seconds = self._next_wait_seconds(config, result)
+                retry_text = (
+                    f"{wait_seconds:g} 秒"
+                    if wait_seconds < 60
+                    else f"{round(wait_seconds / 60)} 分钟"
+                )
                 self._emit(
                     context,
                     MonitorEvent(
                         "waiting",
-                        f"上次结论：{result.message}；下次检测将在 {wait_minutes} 分钟内进行",
+                        f"上次结论：{result.message}；下次检测将在 {retry_text} 内进行，"
+                        "物理网卡或 IP 变化会立即唤醒",
                     ),
                 )
-                context.wake_event.wait(wait_minutes * 60)
+                self._wait_between_cycles(context, wait_seconds)
         except Exception as exc:
             self._emit(
                 context,
@@ -175,6 +185,55 @@ class MonitorController:
             if self._context is context:
                 self._desired_running = False
             self._emit(context, MonitorEvent("stopped", "监控已停止"), force=True)
+
+    def _next_wait_seconds(self, config: AppConfig, result: ConnectionResult) -> float:
+        cooling_down = bool(
+            self._last_shadowrocket_restart is not None
+            and time.monotonic() - self._last_shadowrocket_restart
+            < SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS
+        )
+        if (
+            self._shadowrocket_transport_failures
+            and not cooling_down
+            and self._shadowrocket_transport_wedged(config, result)
+        ):
+            return SHADOWROCKET_TRANSPORT_RETRY_SECONDS
+        if result.connected:
+            return config.interval_minutes * 60
+        if result.auth_status == AuthStatus.REJECTED:
+            return max(config.interval_minutes, AUTH_REJECTED_RETRY_MINUTES) * 60
+        return min(config.interval_minutes, FAILED_CYCLE_RETRY_MINUTES) * 60
+
+    def _wait_between_cycles(self, context: _RunContext, seconds: float) -> None:
+        """周期等待中监听物理网卡/IP 变化，不等完整间隔才处理断链。"""
+        try:
+            baseline = self.environment_provider()
+        except Exception:
+            context.wake_event.wait(seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while not context.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if context.wake_event.wait(min(NETWORK_ENVIRONMENT_POLL_SECONDS, remaining)):
+                return
+            if context.stop_event.is_set():
+                return
+            try:
+                current = self.environment_provider()
+            except Exception:
+                continue
+            if current != baseline:
+                self._emit(
+                    context,
+                    MonitorEvent(
+                        "checking",
+                        f"检测到物理网卡/IP 变化：{baseline or '无接口'} → "
+                        f"{current or '无接口'}，立即重新检测…",
+                    ),
+                )
+                return
 
     def _run_cycle(self, context: _RunContext, config: AppConfig) -> ConnectionResult:
         progress = lambda message: self._emit(  # noqa: E731
@@ -381,25 +440,32 @@ class MonitorController:
             )
         return self._merge_results(result, verified)
 
-    def _handle_shadowrocket_dns_deadlock(
-        self,
-        context: _RunContext,
+    @staticmethod
+    def _shadowrocket_transport_wedged(
         config: AppConfig,
         result: ConnectionResult,
-    ) -> ConnectionResult:
-        """只在明确的 Shadowrocket DNS 僵局中重建 VPN，不替代公网验证。"""
+    ) -> bool:
         direct = result.direct_report
         system = result.system_report
-        wedged = bool(
+        return bool(
             config.shadowrocket_recovery
             and config.direct_mode
             and result.status == InternetStatus.DEGRADED
             and direct
             and direct.status == InternetStatus.ONLINE
             and system
-            and system.status == InternetStatus.UNKNOWN
-            and system.only_dns_errors
+            and system.only_transport_errors
         )
+
+    def _handle_shadowrocket_transport_deadlock(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+    ) -> ConnectionResult:
+        """直连正常而系统传输持续失败时重建 VPN，HTTP 内容异常不触发。"""
+        direct = result.direct_report
+        wedged = self._shadowrocket_transport_wedged(config, result)
         fingerprint = (
             config.shadowrocket_recovery,
             config.direct_mode,
@@ -408,13 +474,13 @@ class MonitorController:
         )
         if fingerprint != self._shadowrocket_context:
             self._shadowrocket_context = fingerprint
-            self._shadowrocket_dns_failures = 0
+            self._shadowrocket_transport_failures = 0
         if not wedged or context.stop_event.is_set():
-            self._shadowrocket_dns_failures = 0
+            self._shadowrocket_transport_failures = 0
             return result
 
-        self._shadowrocket_dns_failures += 1
-        if self._shadowrocket_dns_failures < SHADOWROCKET_DNS_ESCALATE_AFTER:
+        self._shadowrocket_transport_failures += 1
+        if self._shadowrocket_transport_failures < SHADOWROCKET_TRANSPORT_ESCALATE_AFTER:
             return result
 
         now = time.monotonic()
@@ -430,13 +496,13 @@ class MonitorController:
                     + f"；Shadowrocket 重建冷却中，约 {remaining} 分钟后才允许再次尝试",
                 )
         self._last_shadowrocket_restart = now
-        self._shadowrocket_dns_failures = 0
+        self._shadowrocket_transport_failures = 0
 
         self._emit(
             context,
             MonitorEvent(
                 "reconnecting",
-                "物理直连正常，但系统 DNS 已连续失败；正在停止并重新启动 "
+                "物理直连正常，但系统网络传输已连续失败；正在停止并重新启动 "
                 "Shadowrocket 网络扩展，VPN 流量会短暂中断…",
                 "warning",
             ),
@@ -458,7 +524,7 @@ class MonitorController:
             context,
             MonitorEvent(
                 "reconnecting",
-                "Shadowrocket 网络扩展已重建，等待路由和 DNS 就绪后重新验证…",
+                "Shadowrocket 网络扩展已重建，等待路由、DNS 和代理就绪后重新验证…",
                 "warning",
             ),
         )

@@ -1,4 +1,4 @@
-"""macOS NetworkExtension 恢复，目前仅用于 Shadowrocket DNS 僵局。
+"""macOS NetworkExtension 恢复，目前仅用于 Shadowrocket 传输僵局。
 
 只操作系统已存在的 VPN 配置，不杀进程、不删节点、不改代理规则。
 停止成功后必须重新启动同一配置；VPN 已连接本身仍不等于公网恢复。
