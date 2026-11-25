@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from szu_guardian.connectivity import InternetStatus, PathReport, ProbeResult
@@ -341,6 +342,144 @@ class ShadowrocketRecoveryTests(unittest.TestCase):
         client.check_connection.assert_not_called()
         self.assertFalse(final.connected)
         self.assertIn("冷却", final.message)
+
+    def test_auth_evidence_covers_cycles_where_direct_dns_flaps(self):
+        """11-24 22:13 形态：认证刚被接受，随后直连 DNS 失败、VPN 503/TLS EOF。"""
+        client = Mock()
+        client.check_connection.return_value = result(InternetStatus.ONLINE)
+        self.controller.client_factory = Mock(return_value=client)
+        self.controller.environment_provider = lambda: (("en0", "172.28.172.96"),)
+
+        wedged = ConnectionResult(
+            status=InternetStatus.UNKNOWN,
+            message="双路径均未通过",
+            direct_report=PathReport(
+                path="direct",
+                status=InternetStatus.UNKNOWN,
+                probes=(),
+                latency_ms=0,
+                setup_error="无法直连解析 net.szu.edu.cn",
+            ),
+            system_report=PathReport(
+                path="system",
+                status=InternetStatus.UNKNOWN,
+                probes=tuple(
+                    ProbeResult(
+                        name,
+                        f"https://{name.lower()}.test",
+                        False,
+                        kind,
+                        error_kind=kind,
+                    )
+                    for name, kind in (
+                        ("Apple", "tls"),
+                        ("Baidu", "proxy"),
+                        ("Taobao", "proxy"),
+                    )
+                ),
+                latency_ms=20,
+            ),
+            latency_ms=30,
+            auth_status=AuthStatus.ACCEPTED,
+            auth_client_ip="172.28.172.96",
+        )
+
+        with (
+            patch("szu_guardian.vpn.restart_shadowrocket") as restart,
+            patch("szu_guardian.monitor.SHADOWROCKET_RECOVERY_SETTLE_SECONDS", 0),
+        ):
+            restart.return_value.restarted = True
+            restart.return_value.message = "已重建"
+            for _ in range(3):
+                final = self.controller._handle_shadowrocket_transport_deadlock(
+                    self.context,
+                    config(shadowrocket_recovery=True),
+                    wedged,
+                )
+
+        restart.assert_called_once()
+        self.assertTrue(final.connected)
+
+    def test_recent_acceptance_counts_when_later_cycles_cannot_reauthenticate(self):
+        controller = MonitorController(
+            lambda _event: None,
+            config,
+            environment_provider=lambda: (("en0", "172.28.172.96"),),
+        )
+        controller._last_auth_accepted_at = time.monotonic() - 60
+        later_cycle = replace(
+            shadowrocket_wedge(),
+            auth_status=AuthStatus.NOT_ATTEMPTED,
+            auth_client_ip="",
+        )
+        later_cycle = replace(
+            later_cycle,
+            direct_report=PathReport(
+                path="direct",
+                status=InternetStatus.UNKNOWN,
+                probes=(),
+                latency_ms=0,
+                setup_error="无法直连解析 net.szu.edu.cn",
+            ),
+        )
+        self.assertTrue(controller._campus_link_evidence(later_cycle))
+        self.assertTrue(
+            controller._shadowrocket_transport_wedged(
+                config(shadowrocket_recovery=True), later_cycle
+            )
+        )
+
+    def test_expired_auth_evidence_does_not_restart_vpn(self):
+        controller = MonitorController(
+            lambda _event: None,
+            config,
+            environment_provider=lambda: (("en0", "172.28.172.96"),),
+        )
+        controller._last_auth_accepted_at = time.monotonic() - 3600
+        cycle = replace(
+            shadowrocket_wedge(),
+            auth_status=AuthStatus.NOT_ATTEMPTED,
+            auth_client_ip="",
+            direct_report=PathReport(
+                path="direct",
+                status=InternetStatus.UNKNOWN,
+                probes=(),
+                latency_ms=0,
+                setup_error="无法直连解析 net.szu.edu.cn",
+            ),
+        )
+        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
+            for _ in range(4):
+                controller._handle_shadowrocket_transport_deadlock(
+                    self.context, config(shadowrocket_recovery=True), cycle
+                )
+        restart.assert_not_called()
+
+    def test_no_vpn_restart_when_physical_link_disappeared(self):
+        controller = MonitorController(
+            lambda _event: None,
+            config,
+            environment_provider=lambda: (),
+        )
+        controller._last_auth_accepted_at = time.monotonic() - 60
+        wedged = replace(
+            shadowrocket_wedge(),
+            auth_status=AuthStatus.NOT_ATTEMPTED,
+            auth_client_ip="",
+            direct_report=PathReport(
+                path="direct",
+                status=InternetStatus.UNKNOWN,
+                probes=(),
+                latency_ms=0,
+                setup_error="未找到可钉定的校园网物理网卡",
+            ),
+        )
+        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
+            for _ in range(4):
+                controller._handle_shadowrocket_transport_deadlock(
+                    self.context, config(shadowrocket_recovery=True), wedged
+                )
+        restart.assert_not_called()
 
     def test_stop_after_vpn_restart_suppresses_further_probe(self):
         self.controller.client_factory = Mock()

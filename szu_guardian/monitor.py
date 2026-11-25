@@ -23,6 +23,9 @@ SHADOWROCKET_TRANSPORT_ESCALATE_AFTER = 3
 SHADOWROCKET_TRANSPORT_RETRY_SECONDS = 20
 SHADOWROCKET_RECOVERY_SETTLE_SECONDS = 5
 SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS = 30 * 60
+# 认证通过物理直连被门户接受后，多长时间内仍视为“校园链路可用”的证据。
+# 僵局期间后续轮次可能因直连 DNS 抖动无法重新认证，证据不能凭空消失。
+SHADOWROCKET_AUTH_EVIDENCE_SECONDS = 30 * 60
 
 
 def network_environment_fingerprint() -> tuple[tuple[str, str], ...]:
@@ -79,6 +82,7 @@ class MonitorController:
         self._shadowrocket_transport_failures = 0
         self._shadowrocket_context: tuple[object, ...] | None = None
         self._last_shadowrocket_restart: float | None = None
+        self._last_auth_accepted_at: float | None = None
 
     @property
     def running(self) -> bool:
@@ -107,6 +111,7 @@ class MonitorController:
             self._shadowrocket_transport_failures = 0
             self._shadowrocket_context = None
             self._last_shadowrocket_restart = None
+            self._last_auth_accepted_at = None
             self._thread = threading.Thread(
                 target=self._run_loop,
                 args=(context,),
@@ -148,6 +153,9 @@ class MonitorController:
                 self._emit(context, MonitorEvent("checking", "正在检测公共互联网…"))
                 config = self.config_provider()
                 result = self._run_cycle(context, config)
+                if result.auth_succeeded:
+                    # 门户刚经物理链路接受过认证：校园链路可用的直接证据。
+                    self._last_auth_accepted_at = time.monotonic()
                 if context.stop_event.is_set():
                     break
 
@@ -440,19 +448,48 @@ class MonitorController:
             )
         return self._merge_results(result, verified)
 
-    @staticmethod
+    def _physical_link_present(self) -> bool:
+        """物理网卡仍有 IPv4。链路本身已消失时属于 Wi-Fi 问题，不是 VPN 僵局。"""
+        try:
+            return bool(self.environment_provider())
+        except Exception:
+            # 探测失败不能误判成“链路不存在”；此时仍按既有证据处理。
+            return True
+
+    def _campus_link_evidence(self, result: ConnectionResult) -> bool:
+        """直连在线，或门户刚刚经物理链路接受过认证。
+
+        僵局期间直连 DNS 可能一起抖动，后续轮次无法重新认证；
+        此时“刚才认证被接受”仍是校园链路可用的有效证据。
+        """
+        direct = result.direct_report
+        if direct and direct.status == InternetStatus.ONLINE:
+            return True
+        if not self._physical_link_present():
+            return False
+        if result.auth_succeeded:
+            return True
+        return bool(
+            self._last_auth_accepted_at is not None
+            and time.monotonic() - self._last_auth_accepted_at
+            < SHADOWROCKET_AUTH_EVIDENCE_SECONDS
+        )
+
     def _shadowrocket_transport_wedged(
+        self,
         config: AppConfig,
         result: ConnectionResult,
     ) -> bool:
-        direct = result.direct_report
+        """校园链路可用而系统路径全部传输失败，才指向 VPN 本身。
+
+        HTTP 内容异常（门户拦截页）不属于传输失败，不会触发。
+        """
         system = result.system_report
         return bool(
             config.shadowrocket_recovery
             and config.direct_mode
-            and result.status == InternetStatus.DEGRADED
-            and direct
-            and direct.status == InternetStatus.ONLINE
+            and not result.connected
+            and self._campus_link_evidence(result)
             and system
             and system.only_transport_errors
         )
