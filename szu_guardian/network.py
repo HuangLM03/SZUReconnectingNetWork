@@ -127,11 +127,11 @@ def _parse_jsonp_object(text: str) -> dict[str, object]:
 
 def _combine_reports(
     direct: PathReport | None,
-    system: PathReport,
+    system: PathReport | None,
     *,
     direct_enabled: bool,
 ) -> ConnectionResult:
-    latency = max(direct.latency_ms if direct else 0, system.latency_ms)
+    latency = max(direct.latency_ms if direct else 0, system.latency_ms if system else 0)
     if not direct_enabled:
         messages = {
             InternetStatus.ONLINE: "互联网连接正常（系统应用路径通过严格验证）",
@@ -149,6 +149,22 @@ def _combine_reports(
 
     if direct is None:
         raise ValueError("启用直连时必须提供直连报告")
+    if system is None:
+        # 守护暂时关闭 Shadowrocket 期间：只凭物理直连判断校园网是否恢复，
+        # 系统应用路径等 VPN 重新开启后再测。
+        direct_only_messages = {
+            InternetStatus.ONLINE: "互联网连接正常（物理网卡直连通过严格验证）",
+            InternetStatus.DEGRADED: "物理网卡直连只有部分公网探针通过",
+            InternetStatus.BLOCKED: "公共互联网不可用（物理网卡直连被拦截）",
+            InternetStatus.UNKNOWN: "公共互联网状态未知（物理网卡直连未取得在线证据）",
+        }
+        return ConnectionResult(
+            direct.status,
+            direct_only_messages[direct.status],
+            direct,
+            None,
+            latency,
+        )
     if direct.status == InternetStatus.ONLINE and system.status == InternetStatus.ONLINE:
         return ConnectionResult(
             InternetStatus.ONLINE,
@@ -229,8 +245,17 @@ class NetworkClient:
         self.session.headers.update(HEADERS)
         self.portal_session.headers.update(HEADERS)
 
-    def check_connection(self, config: AppConfig | None = None) -> ConnectionResult:
-        """只检测，不认证；CLI 与后台监控共用这一入口。"""
+    def check_connection(
+        self,
+        config: AppConfig | None = None,
+        *,
+        include_system: bool = True,
+    ) -> ConnectionResult:
+        """只检测，不认证；CLI 与后台监控共用这一入口。
+
+        include_system=False 用于守护已暂时关闭 Shadowrocket 的恢复阶段：
+        跳过系统代理 / TUN 路径，只凭绑定物理网卡的直连路径下结论。
+        """
         direct_enabled = config.direct_mode if config is not None else True
         direct_report: PathReport | None = None
         if direct_enabled:
@@ -247,7 +272,10 @@ class NetworkClient:
         else:
             self._configure_direct(False)
 
-        system_report = check_path(self.system_session, "system")
+        system_report = None
+        if not direct_enabled or include_system:
+            # VPN 暂停期间（direct_enabled 且 include_system=False）只看物理直连。
+            system_report = check_path(self.system_session, "system")
         return _combine_reports(
             direct_report,
             system_report,
@@ -376,8 +404,10 @@ class NetworkClient:
         self,
         config: AppConfig,
         progress_callback: ProgressCallback | None = None,
+        *,
+        include_system: bool = True,
     ) -> ConnectionResult:
-        current = self.check_connection(config)
+        current = self.check_connection(config, include_system=include_system)
         if not self._should_authenticate(current):
             return current
 
@@ -405,20 +435,20 @@ class NetworkClient:
         )
         for attempt, delay in enumerate(self.verify_delays, start=1):
             self.sleeper(delay)
-            verified = self.check_connection(config)
+            verified = self.check_connection(config, include_system=include_system)
             latest = replace(
                 verified,
                 auth_status=AuthStatus.ACCEPTED,
                 auth_client_ip=evidence.client_ip,
             )
             if latest.connected:
-                return replace(
-                    latest,
-                    message="互联网已恢复（物理直连与系统应用路径均通过严格验证）"
-                    if config.direct_mode
-                    else "互联网已恢复（系统应用路径通过严格验证）",
-                    recovered=True,
-                )
+                if not config.direct_mode:
+                    message = "互联网已恢复（系统应用路径通过严格验证）"
+                elif not include_system:
+                    message = "互联网已恢复（物理网卡直连通过严格验证）"
+                else:
+                    message = "互联网已恢复（物理直连与系统应用路径均通过严格验证）"
+                return replace(latest, message=message, recovered=True)
             if latest.status == InternetStatus.DEGRADED:
                 return replace(
                     latest,

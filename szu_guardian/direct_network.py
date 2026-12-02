@@ -26,7 +26,24 @@ from urllib3.util.connection import create_connection
 
 
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
-PREFERRED_CAMPUS_NETWORK = ipaddress.ip_network("172.30.0.0/16")
+# 已知的校园网段：教学办公 Wi-Fi（172.28/16）、宿舍 Wi-Fi / ePortal（172.30/16）、
+# 宿舍有线深澜（172.31/16）。刻意不使用 172.16.0.0/12 大段，否则 iPhone USB
+# 共享网络（172.20.10.x）会被误认为校园网。
+PREFERRED_CAMPUS_NETWORK = (
+    ipaddress.ip_network("172.28.0.0/16"),
+    ipaddress.ip_network("172.30.0.0/16"),
+    ipaddress.ip_network("172.31.0.0/16"),
+)
+
+
+def is_campus_ipv4(address: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return parsed.version == 4 and any(
+        parsed in network for network in PREFERRED_CAMPUS_NETWORK
+    )
 DIRECT_DNS_SERVERS = (
     "192.168.247.6",
     "223.5.5.5",
@@ -208,14 +225,29 @@ def macos_adapter_dns_configs(
         for interface, address in _parse_ifconfig(interface_output)
     ]
 
-    def preference(config: AdapterDnsConfig) -> tuple[bool, bool]:
-        return (
-            ipaddress.ip_address(config.source_ip) not in PREFERRED_CAMPUS_NETWORK,
-            not config.interface.startswith("en"),
-        )
-
-    configs.sort(key=preference)
+    wifi_device = macos_wifi_device(command_runner)
+    configs.sort(key=lambda config: _adapter_preference(config, wifi_device))
     return configs
+
+
+def macos_wifi_device(command_runner=_run_command) -> str:
+    """Wi-Fi 硬件端口对应的设备名；读不出时返回空字符串（视为查不到）。"""
+    try:
+        output = command_runner(["networksetup", "-listallhardwareports"])
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not isinstance(output, str):
+        return ""
+    current_is_wifi = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Hardware Port:"):
+            current_is_wifi = stripped.endswith("Wi-Fi")
+        elif stripped.startswith("Device:") and current_is_wifi:
+            device = stripped.split(":", 1)[1].strip()
+            if device:
+                return device
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +375,7 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
 
     configs.sort(
         key=lambda config: (
-            ipaddress.ip_address(config.source_ip) not in PREFERRED_CAMPUS_NETWORK,
+            *_adapter_preference(config),
             not bool(config.dns_servers),
         )
     )
@@ -356,9 +388,23 @@ def discover_adapter_configs() -> list[AdapterDnsConfig]:
     return macos_adapter_dns_configs()
 
 
-def _adapter_preference(config: AdapterDnsConfig) -> tuple[bool, bool]:
+def _adapter_preference(
+    config: AdapterDnsConfig,
+    wifi_device: str = "",
+) -> tuple[bool, bool, bool]:
+    """排序键：校园有线 > 校园无线 > 其他。
+
+    wifi_device 是 Wi-Fi 硬件端口的设备名（macOS）；其余 en* 设备视为有线。
+    查不到 Wi-Fi 设备名时退化为只按校园网段排序，不会错杀。
+    """
+    campus = is_campus_ipv4(config.source_ip)
+    if sys.platform == "win32":
+        wired = not config.is_wlan
+    else:
+        wired = bool(config.interface) and config.interface != wifi_device
     return (
-        ipaddress.ip_address(config.source_ip) not in PREFERRED_CAMPUS_NETWORK,
+        not (wired and campus),
+        not campus,
         not config.interface.startswith("en") if sys.platform != "win32" else False,
     )
 
@@ -669,7 +715,10 @@ class DirectRoute:
         except (OSError, subprocess.SubprocessError) as exc:
             raise DirectNetworkError(f"无法枚举物理网卡：{exc}") from exc
 
-        adapter_configs.sort(key=_adapter_preference)
+        wifi_device = "" if sys.platform == "win32" else macos_wifi_device()
+        adapter_configs.sort(
+            key=lambda config: _adapter_preference(config, wifi_device)
+        )
         routes = [
             cls(
                 config.source_ip,

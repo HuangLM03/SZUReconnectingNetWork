@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from .local_log import LocalLog
-from .monitor import MonitorController, MonitorEvent
+from .monitor import RESTORE_STATE_FILENAME, MonitorController, MonitorEvent
 from .startup import is_autostart_enabled, set_autostart
 from .storage import ConfigStore
 
@@ -26,6 +26,7 @@ class GuardianService:
         self.monitor = MonitorController(
             self.events.put,
             config_provider=store.load,
+            restore_state_path=store.path.parent / RESTORE_STATE_FILENAME,
         )
         self.local_log = LocalLog()
         self._settings_process: subprocess.Popen | None = None

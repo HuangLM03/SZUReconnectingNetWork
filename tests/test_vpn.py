@@ -1,11 +1,12 @@
 import subprocess
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from szu_guardian.vpn import (
     SHADOWROCKET_BUNDLE_ID,
     find_shadowrocket_service,
-    restart_shadowrocket,
+    start_shadowrocket,
+    stop_shadowrocket,
 )
 
 
@@ -16,18 +17,19 @@ def completed(returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
 
-def service_list(connected=True):
+def service_list(connected=True, bundle=SHADOWROCKET_BUNDLE_ID):
     state = "Connected" if connected else "Disconnected"
     return (
         "Available network connection services in the current set:\n"
-        f"* ({state}) {SERVICE_ID} VPN ({SHADOWROCKET_BUNDLE_ID}) "
-        '"Shadowrocket" [VPN:com.liguangming.Shadowrocket]\n'
+        f'* ({state}) {SERVICE_ID} VPN ({bundle}) "Shadowrocket" [VPN:{bundle}]\n'
     )
 
 
 class FakeVpn:
-    def __init__(self, *, stop_code=0, start_code=0, present=True, list_code=0):
-        self.connected = True
+    """用内存状态模拟 scutil：stop/start 成功时才切换连接状态。"""
+
+    def __init__(self, *, connected=True, stop_code=0, start_code=0, present=True, list_code=0):
+        self.connected = connected
         self.present = present
         self.list_code = list_code
         self.stop_code = stop_code
@@ -40,7 +42,6 @@ class FakeVpn:
             return completed(
                 self.list_code,
                 stdout=service_list(self.connected) if self.present else "",
-                stderr="list failed",
             )
         if args[:3] == ["scutil", "--nc", "stop"]:
             if self.stop_code == 0:
@@ -52,76 +53,140 @@ class FakeVpn:
             return completed(self.start_code, stderr="start failed")
         raise AssertionError(f"unexpected command: {args}")
 
+    def actions(self):
+        return [call[2] for call in self.commands if call[2] != "list"]
+
+
+def run(action, vpn):
+    return action(runner=vpn, sleeper=lambda _: None, platform="darwin")
+
 
 class VpnServiceTests(unittest.TestCase):
-    def test_finds_only_connected_shadowrocket_service(self):
-        vpn = FakeVpn()
-        service = find_shadowrocket_service(vpn)
-        self.assertEqual(service.service_id, SERVICE_ID)
-        self.assertTrue(service.connected)
+    def test_finds_only_shadowrocket_service_and_its_state(self):
+        self.assertTrue(find_shadowrocket_service(FakeVpn(connected=True)).connected)
+        self.assertFalse(find_shadowrocket_service(FakeVpn(connected=False)).connected)
+        self.assertIsNone(find_shadowrocket_service(FakeVpn(present=False)))
+        self.assertIsNone(find_shadowrocket_service(FakeVpn(list_code=1)))
 
-    def test_restart_stops_and_starts_same_service(self):
-        vpn = FakeVpn()
-        result = restart_shadowrocket(runner=vpn, sleeper=lambda _: None, platform="darwin")
+    def test_list_failure_is_not_mistaken_for_a_missing_service(self):
+        # scutil --nc list 失败时不能当成「没有 Shadowrocket」而放心地什么都不做。
+        vpn = FakeVpn(list_code=1)
+        self.assertFalse(run(stop_shadowrocket, vpn).ok)
+        self.assertEqual(vpn.actions(), [])
 
-        self.assertTrue(result.restarted)
-        actions = [call[2] for call in vpn.commands if call[2] != "list"]
-        self.assertEqual(actions, ["stop", "start"])
-        self.assertTrue(all(call[3] == SERVICE_ID for call in vpn.commands if call[2] != "list"))
 
-    def test_stop_failure_never_issues_start(self):
-        vpn = FakeVpn(stop_code=1)
-        result = restart_shadowrocket(runner=vpn, sleeper=lambda _: None, platform="darwin")
-        self.assertFalse(result.restarted)
-        self.assertNotIn("start", [call[2] for call in vpn.commands])
-
-    def test_start_failure_clearly_reports_vpn_is_stopped(self):
-        vpn = FakeVpn(start_code=1)
-        result = restart_shadowrocket(runner=vpn, sleeper=lambda _: None, platform="darwin")
-        self.assertFalse(result.restarted)
+class StopTests(unittest.TestCase):
+    def test_stop_confirms_tunnel_exit(self):
+        vpn = FakeVpn(connected=True)
+        result = run(stop_shadowrocket, vpn)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.changed)
+        self.assertEqual(vpn.actions(), ["stop"])
         self.assertFalse(vpn.connected)
-        self.assertIn("请手动打开连接", result.message)
 
-    def test_unconfirmed_stop_does_not_start_over_old_tunnel(self):
+    def test_already_disconnected_means_nothing_to_restore(self):
+        vpn = FakeVpn(connected=False)
+        result = run(stop_shadowrocket, vpn)
+        self.assertTrue(result.ok)
+        self.assertFalse(result.changed)  # 不是守护关的，之后不欠一次恢复
+        self.assertEqual(vpn.actions(), [])
+
+    def test_rejected_stop_is_failure_and_never_reported_as_changed(self):
+        vpn = FakeVpn(stop_code=1)
+        result = run(stop_shadowrocket, vpn)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.changed)
+        self.assertTrue(vpn.connected)
+
+    def test_accepted_stop_without_confirmation_still_owes_a_restore(self):
+        # 停止命令已被系统接受：隧道可能正在退出，必须记为「欠一次恢复」。
         vpn = FakeVpn()
         with patch("szu_guardian.vpn._wait_for_connection_state", return_value=False):
-            result = restart_shadowrocket(runner=vpn, sleeper=lambda _: None, platform="darwin")
-        self.assertFalse(result.restarted)
-        self.assertNotIn("start", [call[2] for call in vpn.commands])
+            result = run(stop_shadowrocket, vpn)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.changed)
 
-    def test_status_query_failure_does_not_confirm_tunnel_exit(self):
+    def test_status_query_failure_never_confirms_tunnel_exit(self):
         from szu_guardian.vpn import _wait_for_connection_state
 
         vpn = FakeVpn(list_code=1)
         with patch("szu_guardian.vpn.time.monotonic", side_effect=[0, 0, 2]):
             confirmed = _wait_for_connection_state(
-                SERVICE_ID,
-                False,
-                runner=vpn,
-                sleeper=lambda _: None,
-                timeout=1,
+                SERVICE_ID, False, runner=vpn, sleeper=lambda _: None, timeout=1
             )
         self.assertFalse(confirmed)
 
+
+class StartTests(unittest.TestCase):
+    def test_start_confirms_tunnel_is_connected(self):
+        vpn = FakeVpn(connected=False)
+        result = run(start_shadowrocket, vpn)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.changed)
+        self.assertEqual(vpn.actions(), ["start"])
+        self.assertTrue(vpn.connected)
+
+    def test_already_connected_needs_no_command(self):
+        vpn = FakeVpn(connected=True)
+        result = run(start_shadowrocket, vpn)
+        self.assertTrue(result.ok)
+        self.assertFalse(result.changed)
+        self.assertEqual(vpn.actions(), [])
+
+    def test_rejected_start_tells_user_to_reconnect_manually(self):
+        vpn = FakeVpn(connected=False, start_code=1)
+        result = run(start_shadowrocket, vpn)
+        self.assertFalse(result.ok)
+        self.assertFalse(vpn.connected)
+        self.assertIn("请手动打开", result.message)
+
     def test_unconfirmed_start_is_not_reported_as_success(self):
-        vpn = FakeVpn()
-        with patch(
-            "szu_guardian.vpn._wait_for_connection_state",
-            side_effect=[True, False],
-        ):
-            result = restart_shadowrocket(runner=vpn, sleeper=lambda _: None, platform="darwin")
-        self.assertFalse(result.restarted)
+        vpn = FakeVpn(connected=False)
+        with patch("szu_guardian.vpn._wait_for_connection_state", return_value=False):
+            result = run(start_shadowrocket, vpn)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.changed)
         self.assertIn("未确认连接", result.message)
+
+
+class SafetyTests(unittest.TestCase):
+    def test_other_vpn_services_are_never_controlled(self):
+        calls = []
+
+        def other_only(args):
+            calls.append(args)
+            return completed(stdout=service_list(bundle="com.example.other"))
+
+        for action in (stop_shadowrocket, start_shadowrocket):
+            result = action(runner=other_only, sleeper=lambda _: None, platform="darwin")
+            self.assertFalse(result.ok)
+            self.assertFalse(result.changed)
+        self.assertTrue(calls)
+        self.assertTrue(all(call[2] == "list" for call in calls))
 
     def test_non_macos_and_missing_service_are_safe_noops(self):
         vpn = FakeVpn()
-        self.assertFalse(restart_shadowrocket(runner=vpn, platform="win32").restarted)
+        for action in (stop_shadowrocket, start_shadowrocket):
+            result = action(runner=vpn, platform="win32")
+            self.assertFalse(result.ok)
+            self.assertFalse(result.changed)
         self.assertEqual(vpn.commands, [])
 
         missing = FakeVpn(present=False)
-        result = restart_shadowrocket(runner=missing, platform="darwin")
-        self.assertFalse(result.restarted)
-        self.assertEqual(missing.commands, [["scutil", "--nc", "list"]])
+        for action in (stop_shadowrocket, start_shadowrocket):
+            result = run(action, missing)
+            self.assertFalse(result.ok)
+            self.assertFalse(result.changed)
+        self.assertEqual(missing.actions(), [])
+
+    def test_command_errors_are_returned_not_raised(self):
+        def explode(_args):
+            raise OSError("scutil missing")
+
+        for action in (stop_shadowrocket, start_shadowrocket):
+            result = action(runner=explode, platform="darwin")
+            self.assertFalse(result.ok)
+            self.assertFalse(result.changed)
 
 
 if __name__ == "__main__":

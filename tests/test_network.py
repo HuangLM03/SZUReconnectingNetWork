@@ -177,6 +177,74 @@ class NetworkClientTests(unittest.TestCase):
         self.assertEqual(result.auth_status, AuthStatus.REJECTED)
         self.assertFalse(result.connected)
 
+    def test_direct_only_mode_skips_system_path_and_concludes_on_direct(self):
+        client = NetworkClient(session=Mock(), system_session=Mock())
+        with (
+            patch.object(client, "_configure_direct"),
+            patch(
+                "szu_guardian.network.check_path",
+                return_value=report(InternetStatus.ONLINE),
+            ) as probe,
+        ):
+            result = client.check_connection(config(), include_system=False)
+
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[1], "direct")
+        self.assertTrue(result.connected)
+        self.assertIsNone(result.system_report)
+        self.assertIn("物理网卡直连", result.message)
+
+    def test_direct_only_mode_reports_blocked_direct_as_not_connected(self):
+        client = NetworkClient(session=Mock(), system_session=Mock())
+        with (
+            patch.object(client, "_configure_direct"),
+            patch(
+                "szu_guardian.network.check_path",
+                return_value=report(InternetStatus.BLOCKED),
+            ),
+        ):
+            result = client.check_connection(config(), include_system=False)
+
+        self.assertFalse(result.connected)
+        self.assertEqual(result.status, InternetStatus.BLOCKED)
+
+    def test_direct_only_flag_reaches_every_check_during_login_verification(self):
+        client = NetworkClient(verify_delays=(0, 0), sleeper=lambda _: None)
+        from szu_guardian.network import AuthEvidence, _combine_reports
+
+        blocked = _combine_reports(report(InternetStatus.BLOCKED), None, direct_enabled=True)
+        online = _combine_reports(report(InternetStatus.ONLINE), None, direct_enabled=True)
+        with (
+            patch.object(client, "check_connection", side_effect=[blocked, online]) as check,
+            patch.object(
+                client,
+                "send_login",
+                return_value=AuthEvidence(AuthStatus.ACCEPTED, "认证成功", "172.30.1.2"),
+            ),
+        ):
+            result = client.ensure_connected(config(), include_system=False)
+
+        self.assertEqual(check.call_count, 2)
+        self.assertTrue(all(not call.kwargs["include_system"] for call in check.call_args_list))
+        self.assertTrue(result.connected)
+        self.assertIsNone(result.system_report)
+        self.assertIn("物理网卡直连", result.message)
+
+    def test_direct_only_is_ignored_when_direct_mode_is_off(self):
+        # 没有直连路径可判断时，不能什么都不测就下结论。
+        client = NetworkClient(session=Mock(), system_session=Mock())
+        with (
+            patch.object(client, "_configure_direct"),
+            patch(
+                "szu_guardian.network.check_path",
+                return_value=report(InternetStatus.ONLINE, "system"),
+            ) as probe,
+        ):
+            result = client.check_connection(config(direct_mode=False), include_system=False)
+
+        self.assertEqual(probe.call_args.args[1], "system")
+        self.assertTrue(result.connected)
+
     def test_dormitory_requires_explicit_result_one(self):
         client = NetworkClient(portal_session=Mock(), session=Mock())
         client.portal_session.get.return_value.url = (

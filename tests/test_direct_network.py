@@ -16,6 +16,7 @@ from szu_guardian.direct_network import (
     _parse_scutil_dns,
     _pin_value,
     _valid_target_ipv4,
+    is_campus_ipv4,
     macos_adapter_dns_configs,
     query_a_record,
 )
@@ -34,6 +35,23 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 en8: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 	inet 172.30.9.1 netmask 0xffff0000
 	status: inactive
+"""
+
+IFCONFIG_WIRED_AND_WIFI = """en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 172.28.161.248 netmask 0xffff0000 broadcast 172.28.255.255
+	status: active
+en6: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 172.31.72.26 netmask 0xffffff00 broadcast 172.31.72.255
+	status: active
+"""
+
+HARDWARE_PORTS_SAMPLE = """Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: c0:95:6d:34:f8:63
+
+Hardware Port: USB 10/100 LAN
+Device: en6
+Ethernet Address: 20:7b:d5:1a:1e:28
 """
 
 
@@ -62,6 +80,42 @@ class AdapterTests(unittest.TestCase):
         campus = AdapterDnsConfig("en5", "172.30.8.9", ())
         hotspot = AdapterDnsConfig("en0", "192.168.1.8", ())
         self.assertLess(_adapter_preference(campus), _adapter_preference(hotspot))
+
+    def test_campus_wired_sorts_before_campus_wifi(self):
+        wired_adapter = AdapterDnsConfig("en6", "172.31.72.26", ())
+        wifi_adapter = AdapterDnsConfig("en0", "172.28.161.248", ())
+        self.assertLess(
+            _adapter_preference(wired_adapter, "en0"),
+            _adapter_preference(wifi_adapter, "en0"),
+        )
+
+    def test_iphone_usb_sharing_is_not_campus(self):
+        # 172.20.10.x 是 iPhone USB 共享网络；不能被当成校园有线。
+        usb = AdapterDnsConfig("en7", "172.20.10.5", ())
+        campus_wifi = AdapterDnsConfig("en0", "172.28.161.248", ())
+        self.assertFalse(is_campus_ipv4("172.20.10.5"))
+        self.assertTrue(is_campus_ipv4("172.31.72.26"))
+        self.assertTrue(is_campus_ipv4("172.30.9.1"))
+        self.assertLess(
+            _adapter_preference(campus_wifi, "en0"),
+            _adapter_preference(usb, "en0"),
+        )
+
+    def test_unknown_wifi_device_degrades_to_campus_ordering(self):
+        # 查不到 Wi-Fi 设备名时不能错杀：校园网卡仍排在最前。
+        campus_wifi = AdapterDnsConfig("en0", "172.28.161.248", ())
+        self.assertEqual(_adapter_preference(campus_wifi, ""), (False, False, False))
+
+    def test_macos_configs_prefer_campus_wired_adapter(self):
+        def runner(args):
+            if args[:1] == ["ifconfig"]:
+                return IFCONFIG_WIRED_AND_WIFI
+            if args[:2] == ["networksetup", "-listallhardwareports"]:
+                return HARDWARE_PORTS_SAMPLE
+            return ""
+
+        configs = macos_adapter_dns_configs(command_runner=runner)
+        self.assertEqual([config.interface for config in configs], ["en6", "en0"])
 
     def test_windows_pin_uses_network_byte_order(self):
         pin = _pin_value("", 5, platform="win32")

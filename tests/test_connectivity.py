@@ -6,9 +6,7 @@ import requests
 
 from szu_guardian.connectivity import (
     InternetStatus,
-    PathReport,
     ProbeSpec,
-    ProbeResult,
     check_path,
     run_probe,
 )
@@ -116,7 +114,7 @@ class StrictProbeTests(unittest.TestCase):
 
 
 class PathAggregationTests(unittest.TestCase):
-    def test_dns_error_is_structured_not_inferred_from_display_message(self):
+    def test_transport_failure_keeps_its_cause_in_diagnostics(self):
         session = Mock()
         session.get.side_effect = requests.exceptions.ConnectionError(
             "Failed to resolve 'www.baidu.com' (NameResolutionError)"
@@ -124,45 +122,9 @@ class PathAggregationTests(unittest.TestCase):
 
         report = check_path(session, "system")
 
-        self.assertTrue(report.only_transport_errors)
-        self.assertTrue(all(probe.error_kind == "dns" for probe in report.probes))
-
-    def test_mixed_dns_and_timeout_is_a_transport_deadlock(self):
-        value = PathReport(
-            path="system",
-            status=InternetStatus.UNKNOWN,
-            probes=(
-                ProbeResult("A", "https://a.test", False, "dns", error_kind="dns"),
-                ProbeResult("B", "https://b.test", False, "timeout", error_kind="timeout"),
-            ),
-            latency_ms=1,
-        )
-        self.assertTrue(value.only_transport_errors)
-
-    def test_one_successful_probe_is_not_a_transport_deadlock(self):
-        value = PathReport(
-            path="system",
-            status=InternetStatus.DEGRADED,
-            probes=(
-                ProbeResult("A", "https://a.test", True, "ok", error_kind=""),
-                ProbeResult("B", "https://b.test", False, "proxy", error_kind="proxy"),
-                ProbeResult("C", "https://c.test", False, "dns", error_kind="dns"),
-            ),
-            latency_ms=1,
-        )
-        self.assertFalse(value.only_transport_errors)
-
-    def test_http_response_errors_are_not_transport_deadlock(self):
-        value = PathReport(
-            path="system",
-            status=InternetStatus.BLOCKED,
-            probes=(
-                ProbeResult("A", "https://a.test", False, "portal", error_kind="response"),
-                ProbeResult("B", "https://b.test", False, "proxy", error_kind="proxy"),
-            ),
-            latency_ms=1,
-        )
-        self.assertFalse(value.only_transport_errors)
+        self.assertEqual(report.status, InternetStatus.UNKNOWN)
+        self.assertTrue(report.probes)
+        self.assertTrue(all("NameResolutionError" in probe.detail for probe in report.probes))
 
     def test_two_independent_successes_are_required(self):
         session = Mock()

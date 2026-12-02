@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import http.client
 import socket
-import ssl
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -17,7 +16,7 @@ from typing import Iterable
 from urllib.parse import urlsplit
 
 import requests
-from urllib3.exceptions import HTTPError as Urllib3HTTPError, NameResolutionError
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from .direct_network import DirectNetworkError, DirectRoute
 
@@ -80,7 +79,6 @@ class ProbeResult:
     status_code: int | None = None
     remote_ip: str = ""
     latency_ms: int | None = None
-    error_kind: str = ""
 
     def diagnostic(self) -> str:
         parts = [self.name, "通过" if self.success else "失败"]
@@ -107,14 +105,6 @@ class PathReport:
     @property
     def succeeded(self) -> int:
         return sum(probe.success for probe in self.probes)
-
-    @property
-    def only_transport_errors(self) -> bool:
-        """所有探针都在传输层失败；HTTP 拦截/错误页不属于这一类。"""
-        transport_errors = {"dns", "proxy", "tls", "timeout", "connection"}
-        return bool(self.probes) and self.succeeded == 0 and all(
-            probe.error_kind in transport_errors for probe in self.probes
-        )
 
     def diagnostic(self) -> str:
         location = self.interface or self.path
@@ -179,29 +169,6 @@ def _validate_response(
     return True, "TLS、来源与响应内容均通过校验"
 
 
-def _probe_error_kind(exc: BaseException) -> str:
-    """沿 requests/urllib3 的异常链识别传输原因，供恢复动作使用。"""
-    current: BaseException | None = exc
-    visited: set[int] = set()
-    while current is not None and id(current) not in visited:
-        visited.add(id(current))
-        text = str(current)
-        if (
-            isinstance(current, (NameResolutionError, socket.gaierror))
-            or "NameResolutionError" in text
-            or "Failed to resolve" in text
-        ):
-            return "dns"
-        current = current.__cause__ or current.__context__
-    if isinstance(exc, (requests.exceptions.SSLError, ssl.SSLError)):
-        return "tls"
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return "proxy"
-    if isinstance(exc, (requests.exceptions.Timeout, TimeoutError, socket.timeout)):
-        return "timeout"
-    return "connection"
-
-
 def run_probe(
     session: requests.Session,
     spec: ProbeSpec,
@@ -227,7 +194,6 @@ def run_probe(
             status_code=response.status_code,
             remote_ip=remote_ip,
             latency_ms=round((time.perf_counter() - started) * 1000),
-            error_kind="" if valid else "response",
         )
     except (
         requests.RequestException,
@@ -242,7 +208,6 @@ def run_probe(
             False,
             f"{type(exc).__name__}: {str(exc)[:180]}",
             latency_ms=round((time.perf_counter() - started) * 1000),
-            error_kind=_probe_error_kind(exc),
         )
     finally:
         if response is not None:

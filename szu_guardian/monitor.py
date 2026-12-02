@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable
 
 from .connectivity import InternetStatus, unavailable_path
@@ -17,15 +18,18 @@ RECOVERY_SETTLE_SECONDS = 5
 RECOVERY_ATTEMPTS = 2
 RECOVERY_RETRY_DELAY = 15
 AUTH_DEADLOCK_ESCALATE_AFTER = 6
-# 仅在用户启用后处理「直连在线 + Shadowrocket 系统传输全部失败」。
-# 连续 3 轮才重建；前两轮间隔 20 秒，避免故障后继续等待 5 分钟。
-SHADOWROCKET_TRANSPORT_ESCALATE_AFTER = 3
-SHADOWROCKET_TRANSPORT_RETRY_SECONDS = 20
-SHADOWROCKET_RECOVERY_SETTLE_SECONDS = 5
-SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS = 30 * 60
-# 认证通过物理直连被门户接受后，多长时间内仍视为“校园链路可用”的证据。
-# 僵局期间后续轮次可能因直连 DNS 抖动无法重新认证，证据不能凭空消失。
-SHADOWROCKET_AUTH_EVIDENCE_SECONDS = 30 * 60
+# 重新开启 Shadowrocket 后，先等它的路由 / DNS / 代理就绪，再复测系统路径。
+VPN_RESUME_SETTLE_SECONDS = 5
+# 「重新开启后复测仍不通过」时进入冷却，期间不再关闭 / 开启，避免 VPN 反复断线。
+VPN_RESUME_COOLDOWN_SECONDS = 30 * 60
+# 关掉卡住的门户登录窗口后，等 macOS 重新认定网络的时间。
+CAPTIVE_SHEET_GRACE_SECONDS = 5
+# 让 macOS 重新认定网络的做法（关弹窗、Wi-Fi 重新关联）失败后的冷却。
+SYSTEM_NUDGE_COOLDOWN_SECONDS = 30 * 60
+SYSTEM_STUCK = "macOS 尚未把校园网认定为可用网络"
+SYSTEM_STUCK_HINT = SYSTEM_STUCK + "；若屏幕上有系统弹出的校园网登录窗口，请手动关闭"
+# 记录「守护关过 Shadowrocket、还没开回去」，守护重启后仍能补上这一次恢复。
+RESTORE_STATE_FILENAME = "vpn-restore.pending"
 
 
 def network_environment_fingerprint() -> tuple[tuple[str, str], ...]:
@@ -67,11 +71,13 @@ class MonitorController:
         config_provider: Callable[[], AppConfig],
         client_factory: Callable[[], NetworkClient] = NetworkClient,
         environment_provider: Callable[[], tuple[tuple[str, str], ...]] = network_environment_fingerprint,
+        restore_state_path: Path | None = None,
     ):
         self.event_callback = event_callback
         self.config_provider = config_provider
         self.client_factory = client_factory
         self.environment_provider = environment_provider
+        self._restore_state_path = restore_state_path
         self._thread: threading.Thread | None = None
         self._context: _RunContext | None = None
         self._lock = threading.Lock()
@@ -79,10 +85,10 @@ class MonitorController:
         self._generation = 0
         self._auth_deadlock = 0
         self._deadlock_context: tuple[object, ...] | None = None
-        self._shadowrocket_transport_failures = 0
-        self._shadowrocket_context: tuple[object, ...] | None = None
-        self._last_shadowrocket_restart: float | None = None
-        self._last_auth_accepted_at: float | None = None
+        # 守护是否关过 Shadowrocket 且还没把它开回去。
+        self._vpn_restore_pending = False
+        self._last_vpn_resume_failure: float | None = None
+        self._last_system_nudge: float | None = None
 
     @property
     def running(self) -> bool:
@@ -96,6 +102,10 @@ class MonitorController:
     def auth_deadlock_count(self) -> int:
         return self._auth_deadlock
 
+    @property
+    def vpn_restore_pending(self) -> bool:
+        return self._vpn_restore_pending
+
     def start(self) -> bool:
         with self._lock:
             if self.running:
@@ -108,10 +118,10 @@ class MonitorController:
             self._context = context
             self._auth_deadlock = 0
             self._deadlock_context = None
-            self._shadowrocket_transport_failures = 0
-            self._shadowrocket_context = None
-            self._last_shadowrocket_restart = None
-            self._last_auth_accepted_at = None
+            self._last_vpn_resume_failure = None
+            self._last_system_nudge = None
+            # 改设置 / 暂停后继续都会重启监控，不能丢掉还没补上的 VPN 恢复。
+            self._vpn_restore_pending = self._read_restore_pending()
             self._thread = threading.Thread(
                 target=self._run_loop,
                 args=(context,),
@@ -153,16 +163,16 @@ class MonitorController:
                 self._emit(context, MonitorEvent("checking", "正在检测公共互联网…"))
                 config = self.config_provider()
                 result = self._run_cycle(context, config)
-                if result.auth_succeeded:
-                    # 门户刚经物理链路接受过认证：校园链路可用的直接证据。
-                    self._last_auth_accepted_at = time.monotonic()
                 if context.stop_event.is_set():
                     break
 
                 result = self._handle_auth_deadlock(context, config, result)
-                result = self._handle_shadowrocket_transport_deadlock(context, config, result)
+                result = self._resume_vpn_after_recovery(
+                    context, config, result, recovered=True
+                )
                 if context.stop_event.is_set():
                     break
+                result = self._annotate_vpn_state(config, result)
                 self._emit(context, self._result_event(result))
 
                 wait_seconds = self._next_wait_seconds(config, result)
@@ -194,18 +204,8 @@ class MonitorController:
                 self._desired_running = False
             self._emit(context, MonitorEvent("stopped", "监控已停止"), force=True)
 
-    def _next_wait_seconds(self, config: AppConfig, result: ConnectionResult) -> float:
-        cooling_down = bool(
-            self._last_shadowrocket_restart is not None
-            and time.monotonic() - self._last_shadowrocket_restart
-            < SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS
-        )
-        if (
-            self._shadowrocket_transport_failures
-            and not cooling_down
-            and self._shadowrocket_transport_wedged(config, result)
-        ):
-            return SHADOWROCKET_TRANSPORT_RETRY_SECONDS
+    @staticmethod
+    def _next_wait_seconds(config: AppConfig, result: ConnectionResult) -> float:
         if result.connected:
             return config.interval_minutes * 60
         if result.auth_status == AuthStatus.REJECTED:
@@ -248,19 +248,374 @@ class MonitorController:
             context,
             MonitorEvent("reconnecting", message, "warning"),
         )
+        client = None
         try:
             client = self.client_factory()
-            initial = client.ensure_connected(config, progress_callback=progress)
+            initial = client.check_connection(
+                config, include_system=self._include_system_path()
+            )
         except Exception as exc:
             # 网络/解析异常是本轮失败，不是监控线程退出的理由。
             initial = self._exception_result(config, exc)
-        if (
+
+        if not initial.connected and self._should_pause_vpn(config, initial):
+            was_paused = self._vpn_restore_pending
+            self._pause_vpn(context, progress)
+            if (
+                self._vpn_restore_pending
+                and not was_paused
+                and client is not None
+                and not context.stop_event.is_set()
+            ):
+                # VPN 刚关闭：只凭物理网卡重新判断，不受代理 / TUN 残留状态影响。
+                try:
+                    initial = client.check_connection(config, include_system=False)
+                except Exception as exc:
+                    initial = self._exception_result(config, exc)
+
+        first_check_connected = initial.connected
+        if not (
             initial.connected
             or initial.status == InternetStatus.DEGRADED
             or initial.auth_status == AuthStatus.REJECTED
         ):
-            return initial
-        return self._recover_and_retry(context, config, initial, progress)
+            initial = self._recover_and_retry(context, config, initial, progress)
+        if not self._vpn_restore_pending:
+            # Shadowrocket 不欠恢复时也要处理：系统没有默认网络，应用同样上不了网。
+            initial = self._ensure_system_network(context, config, initial, progress)
+        return self._resume_vpn_after_recovery(
+            context,
+            config,
+            initial,
+            recovered=not first_check_connected,
+        )
+
+    def _include_system_path(self) -> bool:
+        """守护关闭 Shadowrocket 期间只看物理直连；系统路径等 VPN 重开后再测。"""
+        return not self._vpn_restore_pending
+
+    def _in_vpn_cooldown(self) -> bool:
+        return bool(
+            self._last_vpn_resume_failure is not None
+            and time.monotonic() - self._last_vpn_resume_failure
+            < VPN_RESUME_COOLDOWN_SECONDS
+        )
+
+    def _should_pause_vpn(self, config: AppConfig, result: ConnectionResult) -> bool:
+        if self._vpn_restore_pending:
+            return False
+        if not (config.shadowrocket_recovery and config.direct_mode):
+            return False
+        direct = result.direct_report
+        # 物理直连正常、只是经 VPN 不通：刚重新开启过却仍不通时进入冷却，
+        # 不反复开关；真正的断网（直连也不通）不受冷却限制。
+        if direct and direct.status == InternetStatus.ONLINE and self._in_vpn_cooldown():
+            return False
+        return True
+
+    def _pause_vpn(self, context: _RunContext, progress) -> None:
+        from .vpn import stop_shadowrocket
+
+        self._emit(
+            context,
+            MonitorEvent("reconnecting", "网络未通过验证，开始恢复校园网…", "warning"),
+        )
+        stopped = stop_shadowrocket(sleeper=lambda seconds: self._pause(context, seconds))
+        if stopped.changed:
+            self._set_restore_pending(True)
+            progress("已暂时关闭 Shadowrocket；校园网恢复后将自动重新开启")
+        elif stopped.ok:
+            progress("Shadowrocket 本来就未连接，无需关闭")
+        else:
+            progress(f"无法暂时关闭 Shadowrocket：{stopped.message}；按当前状态继续恢复")
+
+    def _resume_vpn_after_recovery(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+        *,
+        recovered: bool,
+    ) -> ConnectionResult:
+        """校园网已恢复：重新开启此前由守护关闭的 Shadowrocket，并复测两条路径。"""
+        if not (result.connected and self._vpn_restore_pending):
+            return result
+        from .system_network import has_default_network
+        from .vpn import start_shadowrocket
+
+        progress = lambda message: self._emit(  # noqa: E731
+            context,
+            MonitorEvent("reconnecting", message, "warning"),
+        )
+        result = self._ensure_system_network(context, config, result, progress)
+        if context.stop_event.is_set():
+            return result
+        if not has_default_network():
+            # macOS 没有默认网络时会拒绝开启 VPN（No network available），不必尝试。
+            # 「仅直连通过」只是中间状态，不能当作恢复：按两条路径如实复测。
+            final = self._full_recheck(context, config, result)
+            return replace(
+                self._merge_results(result, final),
+                message=final.message + "；" + SYSTEM_STUCK_HINT,
+            )
+
+        self._emit(
+            context,
+            MonitorEvent(
+                "reconnecting",
+                "校园网已恢复，正在重新开启 Shadowrocket…",
+                "warning",
+            ),
+        )
+        started = start_shadowrocket(sleeper=lambda seconds: self._pause(context, seconds))
+        if context.stop_event.is_set():
+            return result
+        if started.ok:
+            self._set_restore_pending(False)
+            self._emit(
+                context,
+                MonitorEvent(
+                    "reconnecting",
+                    "Shadowrocket 已重新开启，正在复测系统应用路径…",
+                    "warning",
+                ),
+            )
+            self._pause(context, VPN_RESUME_SETTLE_SECONDS)
+            if context.stop_event.is_set():
+                return result
+
+        final = self._full_recheck(context, config, result)
+
+        was_failing = recovered or result.recovered
+        if not started.ok:
+            # VPN 仍是关闭状态：保留「欠一次恢复」，下一轮网络正常时继续尝试开启。
+            note = f"；无法自动重新开启 Shadowrocket：{started.message}"
+        elif final.connected:
+            note = "" if was_failing else "；Shadowrocket 已重新开启"
+        else:
+            self._last_vpn_resume_failure = time.monotonic()
+            note = "；Shadowrocket 已重新开启，但复测未全部通过，30 分钟内不再自动开关 VPN"
+
+        if final.connected and started.ok and was_failing:
+            message = "互联网已恢复，Shadowrocket 已重新开启"
+        else:
+            message = final.message + note
+        return self._merge_results(
+            result,
+            replace(final, message=message, recovered=final.connected and was_failing),
+        )
+
+    def _full_recheck(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        fallback: ConnectionResult,
+    ) -> ConnectionResult:
+        """两条路径都重新检测；复测没完成就不能声称系统路径已验证。"""
+        try:
+            return self.client_factory().check_connection(config)
+        except Exception as exc:
+            return replace(
+                fallback,
+                status=InternetStatus.UNKNOWN,
+                message=f"两条路径复查异常：{self._brief_error(exc)}",
+                system_report=unavailable_path("system", exc),
+                recovered=False,
+            )
+
+    def _in_system_nudge_cooldown(self) -> bool:
+        return bool(
+            self._last_system_nudge is not None
+            and time.monotonic() - self._last_system_nudge
+            < SYSTEM_NUDGE_COOLDOWN_SECONDS
+        )
+
+    def _await_default_network(self, context: _RunContext, seconds: float) -> bool:
+        from .system_network import has_default_network
+
+        deadline = time.monotonic() + seconds
+        while not context.stop_event.is_set():
+            if has_default_network():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._pause(context, min(0.5, remaining))
+        return False
+
+    def _ensure_system_network(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+        progress,
+    ) -> ConnectionResult:
+        """物理直连已通、macOS 却没有默认网络时，让系统重新认定。
+
+        脚本登录校园门户不会通知 macOS 自带的门户登录窗口（Captive Network
+        Assistant）。它在等人于弹窗里登录，期间把网卡降级为「不作默认网络」：
+        应用没有默认路由和解析器，VPN 也无法开启（系统回复 No network available）。
+        关掉这个窗口，或让链路重新关联一次（Wi-Fi 重连 / 有线服务重启），
+        系统都会重新检测门户状态。
+        """
+        from .system_network import has_default_network, quit_captive_assistant
+
+        direct = result.direct_report
+        if not (direct and direct.status == InternetStatus.ONLINE) or has_default_network():
+            return result
+        if context.stop_event.is_set() or self._in_system_nudge_cooldown():
+            return replace(result, message=result.message + "；" + SYSTEM_STUCK)
+        self._last_system_nudge = time.monotonic()
+        progress(
+            "物理网卡已能上网，但 macOS 没有把它当作默认网络；"
+            "正在让系统重新检测校园网登录状态…"
+        )
+
+        fixed = False
+        if quit_captive_assistant():
+            progress("已关闭系统弹出的校园网登录窗口，等待 macOS 重新检测…")
+            fixed = self._await_default_network(context, CAPTIVE_SHEET_GRACE_SECONDS)
+        if not fixed and not context.stop_event.is_set():
+            if self._managed_wired_link() is not None:
+                result = self._reassociate_wired(context, config, result, progress)
+                fixed = has_default_network()
+            elif config.wifi_ssid:
+                result = self._reassociate_wifi(context, config, result, progress)
+                fixed = has_default_network()
+        if not fixed or context.stop_event.is_set():
+            return replace(result, message=result.message + "；" + SYSTEM_STUCK_HINT)
+        if self._vpn_restore_pending or result.connected:
+            return result  # VPN 重新开启后会完整复测
+        return self._merge_results(result, self._full_recheck(context, config, result))
+
+    def _reassociate_wired(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+        progress,
+    ) -> ConnectionResult:
+        """重启有线网络服务让 macOS 重新探测门户；已登录则立即恢复为默认网络。"""
+        from .wired import reset_wired_interface
+
+        progress("正在重启有线网络服务，以触发系统重新检测…")
+        try:
+            reset = reset_wired_interface(
+                progress_callback=progress,
+                sleeper=lambda seconds: self._pause(context, seconds),
+                cancel_check=context.stop_event.is_set,
+            )
+        except Exception as exc:
+            progress(f"重启有线网络服务时出错：{self._brief_error(exc)}")
+            return result
+        if not reset.changed or context.stop_event.is_set():
+            return result
+        try:
+            rechecked = self.client_factory().ensure_connected(
+                config,
+                progress_callback=progress,
+                include_system=self._include_system_path(),
+            )
+        except Exception as exc:
+            return replace(
+                result,
+                message=f"有线服务重启后的验证失败：{self._brief_error(exc)}",
+            )
+        return self._merge_results(result, rechecked)
+
+    def _reassociate_wifi(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+        progress,
+    ) -> ConnectionResult:
+        """链路重新关联时 macOS 会重新探测门户；校园网已登录则立即恢复为默认网络。"""
+        from .wifi import reset_wifi_interface
+
+        progress("正在让 Wi-Fi 重新关联一次，以触发系统重新检测…")
+        try:
+            reset = reset_wifi_interface(
+                ssid=config.wifi_ssid,
+                progress_callback=progress,
+                sleeper=lambda seconds: self._pause(context, seconds),
+                cancel_check=context.stop_event.is_set,
+            )
+        except Exception as exc:
+            progress(f"让 Wi-Fi 重新关联时出错：{self._brief_error(exc)}")
+            return result
+        if not reset.changed or context.stop_event.is_set():
+            return result
+        try:
+            rechecked = self.client_factory().ensure_connected(
+                config,
+                progress_callback=progress,
+                include_system=self._include_system_path(),
+            )
+        except Exception as exc:
+            return replace(
+                result,
+                message=f"Wi-Fi 重新关联后的验证失败：{self._brief_error(exc)}",
+            )
+        return self._merge_results(result, rechecked)
+
+    def _annotate_vpn_state(
+        self,
+        config: AppConfig,
+        result: ConnectionResult,
+    ) -> ConnectionResult:
+        """未恢复时说明 Shadowrocket 现在的状态，避免用户以为它还在正常工作。"""
+        if result.connected:
+            return result
+        notes: list[str] = []
+        if self._vpn_restore_pending:
+            notes.append("Shadowrocket 已暂时关闭，校园网恢复后将自动重新开启")
+        elif (
+            config.shadowrocket_recovery
+            and config.direct_mode
+            and result.direct_report
+            and result.direct_report.status == InternetStatus.ONLINE
+            and self._in_vpn_cooldown()
+        ):
+            elapsed = time.monotonic() - (self._last_vpn_resume_failure or 0)
+            remaining = max(1, round((VPN_RESUME_COOLDOWN_SECONDS - elapsed) / 60))
+            notes.append(f"Shadowrocket 自动开关冷却中，约 {remaining} 分钟后再试")
+        if not notes:
+            return result
+        return replace(result, message=result.message + "；" + "；".join(notes))
+
+    def _read_restore_pending(self) -> bool:
+        path = self._restore_state_path
+        if path is None:
+            return False
+        try:
+            return path.exists()
+        except OSError:
+            return False
+
+    def _set_restore_pending(self, pending: bool) -> None:
+        self._vpn_restore_pending = pending
+        path = self._restore_state_path
+        if path is None:
+            return
+        try:
+            if pending:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("restore\n", encoding="utf-8")
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            # 状态文件写不进去不影响本次恢复，只是守护重启后需手动开启 VPN。
+            pass
+
+    def _managed_wired_link(self):
+        """本周期应按有线方式管理的链路；出错时按没有处理（回退 Wi-Fi 逻辑）。"""
+        from .wired import managed_wired_link
+
+        try:
+            return managed_wired_link()
+        except Exception:
+            return None
 
     def _recover_and_retry(
         self,
@@ -276,7 +631,23 @@ class MonitorController:
             if context.stop_event.is_set():
                 return latest
             link_changed = False
-            if config.wifi_ssid:
+            wired = self._managed_wired_link()
+            if wired is not None:
+                # 网线在位：绝不触碰 Wi-Fi。接口已有校园网 IPv4 时连链路动作
+                # 都不需要，直接重新认证——宿舍深澜会话过期就是这种形态。
+                if not wired.has_campus_ipv4:
+                    from .wired import recover_wired_link
+
+                    try:
+                        recovered = recover_wired_link(
+                            progress_callback=progress,
+                            sleeper=lambda seconds: self._pause(context, seconds),
+                            cancel_check=context.stop_event.is_set,
+                        )
+                        link_changed = recovered.changed
+                    except Exception as exc:
+                        progress(f"有线链路恢复出错：{self._brief_error(exc)}")
+            elif config.wifi_ssid:
                 try:
                     wifi = recover_wifi(
                         config.wifi_ssid,
@@ -291,12 +662,13 @@ class MonitorController:
             self._pause(context, RECOVERY_SETTLE_SECONDS)
             if context.stop_event.is_set():
                 return latest
-            client = None
             try:
                 client = self.client_factory()
                 if latest.auth_succeeded and not link_changed:
                     # 链路未重建时重复登录没有意义，只重新验证公共互联网。
-                    verified = client.check_connection(config)
+                    verified = client.check_connection(
+                        config, include_system=self._include_system_path()
+                    )
                     current = replace(
                         verified,
                         auth_status=AuthStatus.ACCEPTED,
@@ -306,6 +678,7 @@ class MonitorController:
                     current = client.ensure_connected(
                         config,
                         progress_callback=progress,
+                        include_system=self._include_system_path(),
                     )
             except Exception as exc:
                 current = replace(
@@ -392,32 +765,46 @@ class MonitorController:
 
         if (
             self._auth_deadlock < AUTH_DEADLOCK_ESCALATE_AFTER
-            or not config.wifi_ssid
             or context.stop_event.is_set()
         ):
             return result
 
+        wired = self._managed_wired_link()
+        if wired is None and not config.wifi_ssid:
+            return result
+
+        link_label = "有线网络服务" if wired is not None else "Wi-Fi 接口"
         self._emit(
             context,
             MonitorEvent(
                 "reconnecting",
                 f"已连续 {AUTH_DEADLOCK_ESCALATE_AFTER} 轮认证已接受但公共互联网不放行，"
-                "正在重置 Wi-Fi 接口；重置后仍需重新验证…",
+                f"正在重置{link_label}；重置后仍需重新验证…",
                 "warning",
             ),
         )
-        from .wifi import reset_wifi_interface
+
+        def emit_progress(message: str) -> None:
+            self._emit(context, MonitorEvent("reconnecting", message, "warning"))
 
         try:
-            reset = reset_wifi_interface(
-                ssid=config.wifi_ssid,
-                progress_callback=lambda message: self._emit(
-                    context,
-                    MonitorEvent("reconnecting", message, "warning"),
-                ),
-                sleeper=lambda seconds: self._pause(context, seconds),
-                cancel_check=context.stop_event.is_set,
-            )
+            if wired is not None:
+                from .wired import reset_wired_interface
+
+                reset = reset_wired_interface(
+                    progress_callback=emit_progress,
+                    sleeper=lambda seconds: self._pause(context, seconds),
+                    cancel_check=context.stop_event.is_set,
+                )
+            else:
+                from .wifi import reset_wifi_interface
+
+                reset = reset_wifi_interface(
+                    ssid=config.wifi_ssid,
+                    progress_callback=emit_progress,
+                    sleeper=lambda seconds: self._pause(context, seconds),
+                    cancel_check=context.stop_event.is_set,
+                )
         except Exception as exc:
             self._auth_deadlock = 0
             return replace(result, message=f"接口重置失败：{self._brief_error(exc)}")
@@ -437,6 +824,7 @@ class MonitorController:
                     context,
                     MonitorEvent("reconnecting", message, "warning"),
                 ),
+                include_system=self._include_system_path(),
             )
         except Exception as exc:
             return self._merge_results(
@@ -447,142 +835,6 @@ class MonitorController:
                 ),
             )
         return self._merge_results(result, verified)
-
-    def _physical_link_present(self) -> bool:
-        """物理网卡仍有 IPv4。链路本身已消失时属于 Wi-Fi 问题，不是 VPN 僵局。"""
-        try:
-            return bool(self.environment_provider())
-        except Exception:
-            # 探测失败不能误判成“链路不存在”；此时仍按既有证据处理。
-            return True
-
-    def _campus_link_evidence(self, result: ConnectionResult) -> bool:
-        """直连在线，或门户刚刚经物理链路接受过认证。
-
-        僵局期间直连 DNS 可能一起抖动，后续轮次无法重新认证；
-        此时“刚才认证被接受”仍是校园链路可用的有效证据。
-        """
-        direct = result.direct_report
-        if direct and direct.status == InternetStatus.ONLINE:
-            return True
-        if not self._physical_link_present():
-            return False
-        if result.auth_succeeded:
-            return True
-        return bool(
-            self._last_auth_accepted_at is not None
-            and time.monotonic() - self._last_auth_accepted_at
-            < SHADOWROCKET_AUTH_EVIDENCE_SECONDS
-        )
-
-    def _shadowrocket_transport_wedged(
-        self,
-        config: AppConfig,
-        result: ConnectionResult,
-    ) -> bool:
-        """校园链路可用而系统路径全部传输失败，才指向 VPN 本身。
-
-        HTTP 内容异常（门户拦截页）不属于传输失败，不会触发。
-        """
-        system = result.system_report
-        return bool(
-            config.shadowrocket_recovery
-            and config.direct_mode
-            and not result.connected
-            and self._campus_link_evidence(result)
-            and system
-            and system.only_transport_errors
-        )
-
-    def _handle_shadowrocket_transport_deadlock(
-        self,
-        context: _RunContext,
-        config: AppConfig,
-        result: ConnectionResult,
-    ) -> ConnectionResult:
-        """直连正常而系统传输持续失败时重建 VPN，HTTP 内容异常不触发。"""
-        direct = result.direct_report
-        wedged = self._shadowrocket_transport_wedged(config, result)
-        fingerprint = (
-            config.shadowrocket_recovery,
-            config.direct_mode,
-            direct.interface if direct else "",
-            direct.source_ip if direct else "",
-        )
-        if fingerprint != self._shadowrocket_context:
-            self._shadowrocket_context = fingerprint
-            self._shadowrocket_transport_failures = 0
-        if not wedged or context.stop_event.is_set():
-            self._shadowrocket_transport_failures = 0
-            return result
-
-        self._shadowrocket_transport_failures += 1
-        if self._shadowrocket_transport_failures < SHADOWROCKET_TRANSPORT_ESCALATE_AFTER:
-            return result
-
-        now = time.monotonic()
-        if self._last_shadowrocket_restart is not None:
-            elapsed = now - self._last_shadowrocket_restart
-            if elapsed < SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS:
-                remaining = round(
-                    (SHADOWROCKET_RECOVERY_COOLDOWN_SECONDS - elapsed) / 60
-                )
-                return replace(
-                    result,
-                    message=result.message
-                    + f"；Shadowrocket 重建冷却中，约 {remaining} 分钟后才允许再次尝试",
-                )
-        self._last_shadowrocket_restart = now
-        self._shadowrocket_transport_failures = 0
-
-        self._emit(
-            context,
-            MonitorEvent(
-                "reconnecting",
-                "物理直连正常，但系统网络传输已连续失败；正在停止并重新启动 "
-                "Shadowrocket 网络扩展，VPN 流量会短暂中断…",
-                "warning",
-            ),
-        )
-        from .vpn import restart_shadowrocket
-
-        restarted = restart_shadowrocket(
-            sleeper=lambda seconds: self._pause(context, seconds)
-        )
-        if not restarted.restarted:
-            return replace(
-                result,
-                message=result.message + f"；{restarted.message}，30 分钟内不再自动重建",
-            )
-        if context.stop_event.is_set():
-            return result
-
-        self._emit(
-            context,
-            MonitorEvent(
-                "reconnecting",
-                "Shadowrocket 网络扩展已重建，等待路由、DNS 和代理就绪后重新验证…",
-                "warning",
-            ),
-        )
-        self._pause(context, SHADOWROCKET_RECOVERY_SETTLE_SECONDS)
-        if context.stop_event.is_set():
-            return result
-        try:
-            # 物理校园链路未变化，只重新检测；不重复认证或重置 Wi-Fi。
-            verified = self.client_factory().check_connection(config)
-        except Exception as exc:
-            return replace(
-                result,
-                message=f"Shadowrocket 已重建，但公网复查异常：{self._brief_error(exc)}",
-            )
-        final = self._merge_results(result, verified)
-        if not final.connected:
-            final = replace(
-                final,
-                message=final.message + "；Shadowrocket 已重建，但系统路径仍未恢复",
-            )
-        return final
 
     @staticmethod
     def _result_event(result: ConnectionResult) -> MonitorEvent:

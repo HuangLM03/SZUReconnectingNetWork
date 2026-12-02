@@ -13,10 +13,14 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .direct_network import _parse_ifconfig, discover_adapter_configs
+from .safety import refuse_in_tests
 
 
 CommandRunner = Callable[[list[str]], subprocess.CompletedProcess]
 CancelCheck = Callable[[], bool]
+
+# 只读查询（ifconfig、-getairportnetwork 等）在测试里无害；只有这些会改变链路状态。
+_MUTATING_ARGUMENTS = ("-setairportpower", "-setairportnetwork", "connect")
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +32,8 @@ class WifiResult:
 
 
 def _default_runner(args: list[str]) -> subprocess.CompletedProcess:
+    if any(argument in args for argument in _MUTATING_ARGUMENTS):
+        refuse_in_tests(" ".join(args))
     return subprocess.run(args, capture_output=True, text=True, timeout=15)
 
 

@@ -1,37 +1,75 @@
+import tempfile
 import threading
 import time
 import unittest
-from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from szu_guardian.connectivity import InternetStatus, PathReport, ProbeResult
 from szu_guardian.models import AppConfig
 from szu_guardian.monitor import MonitorController, _RunContext
 from szu_guardian.network import AuthStatus, ConnectionResult
+from szu_guardian.vpn import VpnActionResult
+from szu_guardian.wired import WiredLink
+
+
+CLIENT_IP = "172.30.1.2"
 
 
 def path_report(status, path="direct"):
-    return PathReport(
-        path=path,
-        status=status,
-        probes=(
-            ProbeResult("A", "https://a.test", status == InternetStatus.ONLINE, "test"),
-            ProbeResult("B", "https://b.test", status == InternetStatus.ONLINE, "test"),
-        ),
-        latency_ms=20,
-    )
+    probes = ()
+    if status == InternetStatus.ONLINE:
+        probes = tuple(
+            ProbeResult(name, f"https://{name.lower()}.test", True, "verified")
+            for name in ("Apple", "Baidu")
+        )
+    return PathReport(path=path, status=status, probes=probes, latency_ms=20)
 
 
-def result(status=InternetStatus.BLOCKED, auth=AuthStatus.NOT_ATTEMPTED):
+def connection(
+    direct=InternetStatus.BLOCKED,
+    system="same",
+    auth=AuthStatus.NOT_ATTEMPTED,
+):
+    """与 network._combine_reports 相同的聚合语义；system=None 表示只测了直连。"""
+    if system == "same":
+        system = direct
+    accepted = auth == AuthStatus.ACCEPTED
+    if system is None:
+        return ConnectionResult(
+            direct,
+            direct.value,
+            path_report(direct),
+            None,
+            20,
+            auth_status=auth,
+            auth_client_ip=CLIENT_IP if accepted else "",
+        )
+    if direct == InternetStatus.ONLINE and system == InternetStatus.ONLINE:
+        status = InternetStatus.ONLINE
+    elif (
+        InternetStatus.ONLINE in (direct, system)
+        or InternetStatus.DEGRADED in (direct, system)
+    ):
+        status = InternetStatus.DEGRADED
+    elif direct == InternetStatus.BLOCKED and system == InternetStatus.BLOCKED:
+        status = InternetStatus.BLOCKED
+    else:
+        status = InternetStatus.UNKNOWN
     return ConnectionResult(
-        status=status,
-        message=status.value,
-        direct_report=path_report(status),
-        system_report=path_report(status, "system"),
-        latency_ms=20,
+        status,
+        status.value,
+        path_report(direct),
+        path_report(system, "system"),
+        20,
         auth_status=auth,
-        auth_client_ip="172.30.1.2" if auth == AuthStatus.ACCEPTED else "",
+        auth_client_ip=CLIENT_IP if accepted else "",
     )
+
+
+def online():
+    """物理直连与系统应用路径都严格通过。"""
+    return connection(InternetStatus.ONLINE, InternetStatus.ONLINE)
 
 
 def config(**kwargs):
@@ -40,14 +78,59 @@ def config(**kwargs):
     return AppConfig(**values)
 
 
+def disable_recovery_delays(testcase):
+    """恢复流程里的稳定等待 / 重试间隔在测试中置零，避免真实睡眠。"""
+    for name in ("RECOVERY_SETTLE_SECONDS", "RECOVERY_RETRY_DELAY"):
+        patcher = patch(f"szu_guardian.monitor.{name}", 0)
+        patcher.start()
+        testcase.addCleanup(patcher.stop)
+
+
+def assume_healthy_system_network(testcase):
+    """默认假定 macOS 已有默认网络；专门测「系统卡住」的用例再自行覆盖。"""
+    patcher = patch("szu_guardian.system_network.has_default_network", return_value=True)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
+def network_states(*values):
+    """依次返回 values，最后一个值一直保持。"""
+    remaining = list(values)
+
+    def next_value():
+        return remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+    return next_value
+
+
 class RecoveryCycleTests(unittest.TestCase):
     def setUp(self):
         self.context = _RunContext(1)
         self.controller = MonitorController(lambda _event: None, config)
+        disable_recovery_delays(self)
+        assume_healthy_system_network(self)
+
+    def test_healthy_network_only_checks_and_never_enters_recovery(self):
+        client = Mock()
+        client.check_connection.return_value = connection(
+            InternetStatus.ONLINE, InternetStatus.ONLINE
+        )
+        self.controller.client_factory = Mock(return_value=client)
+
+        with patch("szu_guardian.wifi.recover_wifi") as recover:
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        self.assertFalse(final.recovered)
+        self.assertTrue(client.check_connection.call_args.kwargs["include_system"])
+        client.ensure_connected.assert_not_called()
+        recover.assert_not_called()
 
     def test_degraded_path_never_triggers_wifi_or_reauthentication(self):
         client = Mock()
-        client.ensure_connected.return_value = result(InternetStatus.DEGRADED)
+        client.check_connection.return_value = connection(
+            InternetStatus.ONLINE, InternetStatus.BLOCKED
+        )
         self.controller.client_factory = Mock(return_value=client)
 
         with patch("szu_guardian.wifi.recover_wifi") as recover:
@@ -55,11 +138,13 @@ class RecoveryCycleTests(unittest.TestCase):
 
         self.assertEqual(final.status, InternetStatus.DEGRADED)
         recover.assert_not_called()
-        client.ensure_connected.assert_called_once()
+        client.ensure_connected.assert_not_called()
 
     def test_auth_rejection_never_triggers_wifi_recovery(self):
         client = Mock()
-        client.ensure_connected.return_value = result(auth=AuthStatus.REJECTED)
+        client.check_connection.return_value = connection(
+            auth=AuthStatus.REJECTED
+        )
         self.controller.client_factory = Mock(return_value=client)
 
         with patch("szu_guardian.wifi.recover_wifi") as recover:
@@ -67,10 +152,25 @@ class RecoveryCycleTests(unittest.TestCase):
 
         self.assertEqual(final.auth_status, AuthStatus.REJECTED)
         recover.assert_not_called()
+        client.ensure_connected.assert_not_called()
+
+    def test_outage_authenticates_and_keeps_failure_when_verification_fails(self):
+        client = Mock()
+        client.check_connection.return_value = connection()
+        client.ensure_connected.return_value = connection(auth=AuthStatus.ACCEPTED)
+        self.controller.client_factory = Mock(return_value=client)
+
+        final = self.controller._run_cycle(self.context, config())
+
+        self.assertFalse(final.connected)
+        self.assertTrue(final.auth_succeeded)
+        client.ensure_connected.assert_called_once()
+        self.assertTrue(client.ensure_connected.call_args.kwargs["include_system"])
 
     def test_initial_accepted_auth_survives_recovery_exception(self):
         first = Mock()
-        first.ensure_connected.return_value = result(auth=AuthStatus.ACCEPTED)
+        first.check_connection.return_value = connection(auth=AuthStatus.ACCEPTED)
+        first.ensure_connected.return_value = connection(auth=AuthStatus.ACCEPTED)
         second = Mock()
         second.check_connection.side_effect = OSError("DNS disappeared")
         self.controller.client_factory = Mock(side_effect=[first, second])
@@ -86,14 +186,16 @@ class RecoveryCycleTests(unittest.TestCase):
 
         self.assertTrue(final.auth_succeeded)
         self.assertFalse(final.connected)
-        self.assertEqual(final.auth_client_ip, "172.30.1.2")
+        self.assertEqual(final.auth_client_ip, CLIENT_IP)
         self.assertIn("DNS disappeared", final.message)
 
     def test_initial_network_exception_enters_recovery_instead_of_killing_thread(self):
         first = Mock()
-        first.ensure_connected.side_effect = OSError("route changed")
+        first.check_connection.side_effect = OSError("route changed")
         second = Mock()
-        second.ensure_connected.return_value = result(InternetStatus.ONLINE)
+        second.ensure_connected.return_value = connection(
+            InternetStatus.ONLINE, InternetStatus.ONLINE
+        )
         self.controller.client_factory = Mock(side_effect=[first, second])
 
         with (
@@ -107,9 +209,12 @@ class RecoveryCycleTests(unittest.TestCase):
 
     def test_accepted_auth_without_link_change_only_reruns_internet_check(self):
         first = Mock()
-        first.ensure_connected.return_value = result(auth=AuthStatus.ACCEPTED)
+        first.check_connection.return_value = connection(auth=AuthStatus.ACCEPTED)
+        first.ensure_connected.return_value = connection(auth=AuthStatus.ACCEPTED)
         second = Mock()
-        second.check_connection.return_value = result(InternetStatus.ONLINE)
+        second.check_connection.return_value = connection(
+            InternetStatus.ONLINE, InternetStatus.ONLINE
+        )
         self.controller.client_factory = Mock(side_effect=[first, second])
 
         with (
@@ -128,9 +233,12 @@ class RecoveryCycleTests(unittest.TestCase):
 
     def test_changed_link_allows_fresh_full_authentication(self):
         first = Mock()
-        first.ensure_connected.return_value = result(auth=AuthStatus.ACCEPTED)
+        first.check_connection.return_value = connection(auth=AuthStatus.ACCEPTED)
+        first.ensure_connected.return_value = connection(auth=AuthStatus.ACCEPTED)
         second = Mock()
-        second.ensure_connected.return_value = result(InternetStatus.ONLINE)
+        second.ensure_connected.return_value = connection(
+            InternetStatus.ONLINE, InternetStatus.ONLINE
+        )
         self.controller.client_factory = Mock(side_effect=[first, second])
 
         with (
@@ -146,6 +254,453 @@ class RecoveryCycleTests(unittest.TestCase):
         second.ensure_connected.assert_called_once()
 
 
+class VpnPauseResumeTests(unittest.TestCase):
+    """断网 → 先关闭 Shadowrocket → 只凭物理直连恢复 → 成功后再开启并复测。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_path = Path(directory.name) / "vpn-restore.pending"
+        self.events = []
+        self.controller = MonitorController(
+            lambda event: self.events.append(event),
+            config,
+            restore_state_path=self.state_path,
+        )
+        self.context = _RunContext(1)
+        self.enabled = config(shadowrocket_recovery=True)
+        disable_recovery_delays(self)
+        assume_healthy_system_network(self)
+        targets = (
+            ("stop_shadowrocket", True, "Shadowrocket 已暂时关闭"),
+            ("start_shadowrocket", True, "Shadowrocket 已重新开启"),
+        )
+        for name, ok, message in targets:
+            patcher = patch(
+                f"szu_guardian.vpn.{name}",
+                return_value=VpnActionResult(ok=ok, message=message, changed=True),
+            )
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch("szu_guardian.monitor.VPN_RESUME_SETTLE_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def use_client(self, checks, ensure=None):
+        client = Mock()
+        client.check_connection.side_effect = checks
+        client.ensure_connected.return_value = ensure or connection()
+        self.controller.client_factory = Mock(return_value=client)
+        return client
+
+    def reconnecting_messages(self):
+        return [event.message for event in self.events if event.state == "reconnecting"]
+
+    def test_feature_is_opt_in_and_requires_direct_mode(self):
+        for current in (config(), config(shadowrocket_recovery=True, direct_mode=False)):
+            client = self.use_client([connection()])
+            self.controller._run_cycle(self.context, current)
+            client.check_connection.assert_called_once()
+
+        self.stop_shadowrocket.assert_not_called()
+        self.start_shadowrocket.assert_not_called()
+
+    def test_healthy_network_never_touches_vpn(self):
+        self.use_client([connection(InternetStatus.ONLINE, InternetStatus.ONLINE)])
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        self.assertTrue(final.connected)
+        self.stop_shadowrocket.assert_not_called()
+        self.start_shadowrocket.assert_not_called()
+
+    def test_outage_pauses_vpn_then_recovers_on_direct_path_before_resuming(self):
+        client = self.use_client(
+            [
+                connection(),  # 首次检测：两条路径都不通，VPN 还开着
+                connection(system=None),  # VPN 关闭后只凭物理直连重测
+                connection(InternetStatus.ONLINE, InternetStatus.ONLINE),  # 重开 VPN 后完整复测
+            ],
+            ensure=connection(InternetStatus.ONLINE, system=None, auth=AuthStatus.ACCEPTED),
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        self.stop_shadowrocket.assert_called_once()
+        self.start_shadowrocket.assert_called_once()
+        self.assertFalse(client.check_connection.call_args_list[1].kwargs["include_system"])
+        self.assertFalse(client.ensure_connected.call_args.kwargs["include_system"])
+        # VPN 重开后的完整复测默认两条路径都测
+        self.assertTrue(client.check_connection.call_args_list[2].kwargs.get("include_system", True))
+        messages = self.reconnecting_messages()
+        self.assertLess(
+            next(i for i, m in enumerate(messages) if m.startswith("已暂时关闭")),
+            next(i for i, m in enumerate(messages) if m.startswith("校园网已恢复，正在重新开启")),
+        )
+        self.assertTrue(final.connected)
+        self.assertTrue(final.recovered)
+        self.assertEqual(final.message, "互联网已恢复，Shadowrocket 已重新开启")
+        self.assertFalse(self.controller.vpn_restore_pending)
+        self.assertFalse(self.state_path.exists())
+
+    def test_failed_recovery_leaves_vpn_off_and_says_so(self):
+        self.use_client(
+            [connection(), connection(system=None)],
+            ensure=connection(system=None, auth=AuthStatus.ACCEPTED),
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+        shown = self.controller._annotate_vpn_state(self.enabled, final)
+
+        self.stop_shadowrocket.assert_called_once()
+        self.start_shadowrocket.assert_not_called()
+        self.assertFalse(final.connected)
+        self.assertTrue(self.controller.vpn_restore_pending)
+        self.assertTrue(self.state_path.exists())
+        self.assertIn("Shadowrocket 已暂时关闭", shown.message)
+
+    def test_next_cycle_checks_direct_only_and_resumes_vpn_without_reauthenticating(self):
+        self.controller._set_restore_pending(True)
+        client = self.use_client(
+            [
+                connection(InternetStatus.ONLINE, system=None),
+                connection(InternetStatus.ONLINE, InternetStatus.ONLINE),
+            ]
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        self.assertFalse(client.check_connection.call_args_list[0].kwargs["include_system"])
+        client.ensure_connected.assert_not_called()
+        self.stop_shadowrocket.assert_not_called()
+        self.start_shadowrocket.assert_called_once()
+        self.assertTrue(final.connected)
+        self.assertFalse(final.recovered)  # 本轮一开始就是正常的，不算“恢复”
+        self.assertFalse(self.controller.vpn_restore_pending)
+
+    def test_failed_resume_keeps_restore_intent_and_tells_user(self):
+        self.controller._set_restore_pending(True)
+        self.start_shadowrocket.return_value = VpnActionResult(
+            ok=False, message="系统拒绝了启动命令，请手动打开 Shadowrocket 连接"
+        )
+        self.use_client(
+            [
+                connection(InternetStatus.ONLINE, system=None),
+                connection(InternetStatus.ONLINE, InternetStatus.ONLINE),
+            ]
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        self.assertTrue(self.controller.vpn_restore_pending)
+        self.assertTrue(self.state_path.exists())
+        self.assertTrue(final.connected)  # VPN 关着但直连可用，如实报告
+        self.assertIn("无法自动重新开启", final.message)
+        self.assertIn("请手动打开", final.message)
+
+    def test_resume_with_failed_recheck_is_not_online_and_starts_cooldown(self):
+        self.controller._set_restore_pending(True)
+        client = self.use_client(
+            [
+                connection(InternetStatus.ONLINE, system=None),
+                connection(InternetStatus.ONLINE, InternetStatus.BLOCKED),
+                connection(InternetStatus.ONLINE, InternetStatus.BLOCKED),  # 冷却中的下一轮
+            ]
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+        self.controller._run_cycle(self.context, self.enabled)
+        shown = self.controller._annotate_vpn_state(self.enabled, final)
+
+        self.start_shadowrocket.assert_called_once()
+        self.stop_shadowrocket.assert_not_called()  # 冷却中没有再次关闭
+        self.assertEqual(client.check_connection.call_count, 3)
+        self.assertFalse(final.connected)
+        self.assertFalse(final.recovered)
+        self.assertFalse(self.controller.vpn_restore_pending)  # VPN 已开回，不欠恢复
+        self.assertIn("30 分钟内不再自动开关", final.message)
+        self.assertIn("冷却中", shown.message)
+
+    def test_real_outage_still_pauses_vpn_during_cooldown(self):
+        self.controller._last_vpn_resume_failure = time.monotonic()
+        self.use_client([connection(), connection(system=None)])
+
+        self.controller._run_cycle(self.context, self.enabled)
+
+        self.stop_shadowrocket.assert_called_once()
+        self.assertTrue(self.controller.vpn_restore_pending)
+
+    def test_rejected_stop_reports_reason_and_recovers_with_vpn_untouched(self):
+        self.stop_shadowrocket.return_value = VpnActionResult(
+            ok=False, message="无法停止 Shadowrocket：denied"
+        )
+        client = self.use_client(
+            [connection()],
+            ensure=connection(InternetStatus.ONLINE, InternetStatus.ONLINE),
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        client.check_connection.assert_called_once()  # 没有发生「关闭后仅直连」的二次检测
+        self.assertTrue(client.ensure_connected.call_args.kwargs["include_system"])
+        self.assertFalse(self.controller.vpn_restore_pending)
+        self.start_shadowrocket.assert_not_called()
+        self.assertTrue(any("无法暂时关闭 Shadowrocket" in m for m in self.reconnecting_messages()))
+        self.assertTrue(final.connected)
+
+    def test_vpn_already_off_is_not_ours_to_restore(self):
+        self.stop_shadowrocket.return_value = VpnActionResult(ok=True, message="本来就未连接")
+        client = self.use_client(
+            [connection()],
+            ensure=connection(InternetStatus.ONLINE, InternetStatus.ONLINE),
+        )
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        self.assertFalse(self.controller.vpn_restore_pending)
+        self.assertTrue(client.ensure_connected.call_args.kwargs["include_system"])
+        self.start_shadowrocket.assert_not_called()
+        self.assertIn("本来就未连接", " ".join(self.reconnecting_messages()))
+        self.assertTrue(final.connected)
+        self.assertTrue(final.recovered)
+
+    def test_stop_during_vpn_pause_prevents_further_recovery(self):
+        def stop_now(**_kwargs):
+            self.context.stop_event.set()
+            return VpnActionResult(ok=True, message="已暂时关闭", changed=True)
+
+        self.stop_shadowrocket.side_effect = stop_now
+        client = self.use_client([connection()])
+
+        final = self.controller._run_cycle(self.context, self.enabled)
+
+        client.check_connection.assert_called_once()
+        client.ensure_connected.assert_not_called()
+        self.start_shadowrocket.assert_not_called()
+        self.assertFalse(final.connected)
+
+    def test_restore_intent_survives_monitor_restart(self):
+        self.controller._set_restore_pending(True)
+
+        fresh = MonitorController(
+            lambda _event: None, config, restore_state_path=self.state_path
+        )
+        self.assertTrue(fresh._read_restore_pending())
+        self.controller._set_restore_pending(False)
+        self.assertFalse(self.state_path.exists())
+        self.assertFalse(fresh._read_restore_pending())
+        self.assertFalse(
+            MonitorController(lambda _event: None, config)._read_restore_pending()
+        )
+
+    def test_interface_reset_recovery_also_resumes_vpn(self):
+        self.controller._set_restore_pending(True)
+        managed = config(shadowrocket_recovery=True, wifi_ssid="SZU_WLAN")
+        verified = Mock()
+        verified.ensure_connected.return_value = connection(
+            InternetStatus.ONLINE, system=None
+        )
+        verified.check_connection.return_value = connection(
+            InternetStatus.ONLINE, InternetStatus.ONLINE
+        )
+        self.controller.client_factory = Mock(return_value=verified)
+
+        with patch("szu_guardian.wifi.reset_wifi_interface") as reset:
+            reset.return_value.changed = True
+            stuck = connection(auth=AuthStatus.ACCEPTED)
+            for _ in range(6):  # 连续 6 轮僵局后才重置接口
+                after_reset = self.controller._handle_auth_deadlock(
+                    self.context, managed, stuck
+                )
+            final = self.controller._resume_vpn_after_recovery(
+                self.context, managed, after_reset, recovered=True
+            )
+
+        reset.assert_called_once()
+        self.assertFalse(verified.ensure_connected.call_args.kwargs["include_system"])
+        self.start_shadowrocket.assert_called_once()
+        self.assertTrue(final.connected)
+        self.assertTrue(final.recovered)
+        self.assertFalse(self.controller.vpn_restore_pending)
+
+    def test_full_loop_emits_one_recovered_online_event(self):
+        self.use_client(
+            [
+                connection(),
+                connection(system=None),
+                connection(InternetStatus.ONLINE, InternetStatus.ONLINE),
+            ],
+            ensure=connection(InternetStatus.ONLINE, system=None, auth=AuthStatus.ACCEPTED),
+        )
+        self.controller.config_provider = Mock(return_value=self.enabled)
+        # 第一轮结束后立即停止，只观察这一轮。
+        self.controller._wait_between_cycles = Mock(
+            side_effect=lambda context, _seconds: context.stop_event.set()
+        )
+
+        self.controller._run_loop(self.context)
+
+        online = [event for event in self.events if event.state == "online"]
+        self.assertEqual(len(online), 1)
+        self.assertTrue(online[0].recovered)
+        self.assertEqual(online[0].message, "互联网已恢复，Shadowrocket 已重新开启")
+        self.assertEqual(self.events[-1].state, "stopped")
+
+
+class SystemNetworkNudgeTests(unittest.TestCase):
+    """2026-12-01 凌晨：校园网已通，但 macOS 的门户登录窗口卡住，没有默认网络。"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.events = []
+        self.controller = MonitorController(
+            lambda event: self.events.append(event),
+            config,
+            restore_state_path=Path(directory.name) / "vpn-restore.pending",
+        )
+        self.context = _RunContext(1)
+        self.managed = config(shadowrocket_recovery=True, wifi_ssid="SZU_WLAN")
+        disable_recovery_delays(self)
+        for target, kwargs in (
+            ("szu_guardian.monitor.CAPTIVE_SHEET_GRACE_SECONDS", {"new": 0}),
+            ("szu_guardian.monitor.VPN_RESUME_SETTLE_SECONDS", {"new": 0}),
+            (
+                "szu_guardian.vpn.start_shadowrocket",
+                {"return_value": VpnActionResult(ok=True, message="已重新开启", changed=True)},
+            ),
+            (
+                # 这里默认当作「VPN 本来就没连」；需要真实暂停路径的用例自行覆盖。
+                "szu_guardian.vpn.stop_shadowrocket",
+                {"return_value": VpnActionResult(ok=True, message="本来就未连接")},
+            ),
+            ("szu_guardian.system_network.quit_captive_assistant", {"return_value": False}),
+        ):
+            patcher = patch(target, **kwargs)
+            setattr(self, target.rsplit(".", 1)[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = patch("szu_guardian.wifi.reset_wifi_interface")
+        self.reset = patcher.start()
+        self.reset.return_value.changed = True
+        self.reset.return_value.message = "链路已重建"
+        self.addCleanup(patcher.stop)
+        self.network = self.patch_network(True)
+
+    def patch_network(self, *values):
+        patcher = patch(
+            "szu_guardian.system_network.has_default_network",
+            side_effect=network_states(*values),
+        )
+        mock = patcher.start()
+        self.addCleanup(patcher.stop)
+        return mock
+
+    def use_client(self, checks, ensure=None):
+        client = Mock()
+        client.check_connection.side_effect = checks
+        client.ensure_connected.return_value = ensure or connection(system=None)
+        self.controller.client_factory = Mock(return_value=client)
+        return client
+
+    def messages(self):
+        return " ".join(event.message for event in self.events)
+
+    def test_healthy_system_network_is_never_nudged(self):
+        client = self.use_client(
+            [connection(InternetStatus.ONLINE, system=None), online()]
+        )
+        self.controller._set_restore_pending(True)
+
+        final = self.controller._run_cycle(self.context, self.managed)
+
+        self.assertTrue(final.connected)
+        self.quit_captive_assistant.assert_not_called()
+        self.reset.assert_not_called()
+        self.start_shadowrocket.assert_called_once()
+
+    def test_closing_stale_captive_window_lets_vpn_start_again(self):
+        self.network.side_effect = network_states(False, True)
+        self.quit_captive_assistant.return_value = True
+        client = self.use_client(
+            [connection(InternetStatus.ONLINE, system=None), online()]
+        )
+        self.controller._set_restore_pending(True)
+
+        final = self.controller._run_cycle(self.context, self.managed)
+
+        self.quit_captive_assistant.assert_called_once()
+        self.reset.assert_not_called()  # 关掉窗口就够了，不必重启链路
+        self.start_shadowrocket.assert_called_once()
+        # 首次仅直连检测 + VPN 重开后的完整复测；中间没有多余的 Wi-Fi 重关联验证
+        self.assertEqual(client.check_connection.call_count, 2)
+        self.assertTrue(final.connected)
+        self.assertFalse(final.recovered)  # 本轮一开始直连就是通的，不算「恢复」
+        self.assertIn("已关闭系统弹出的校园网登录窗口", self.messages())
+
+    def test_wifi_reassociation_is_the_fallback_when_no_window_is_open(self):
+        self.network.side_effect = network_states(False, True)
+        client = self.use_client(
+            [
+                connection(InternetStatus.ONLINE, system=None),
+                online(),
+            ],
+            ensure=connection(InternetStatus.ONLINE, system=None),
+        )
+        self.controller._set_restore_pending(True)
+
+        final = self.controller._run_cycle(self.context, self.managed)
+
+        self.quit_captive_assistant.assert_called_once()
+        self.reset.assert_called_once()
+        self.assertFalse(client.ensure_connected.call_args.kwargs["include_system"])
+        self.start_shadowrocket.assert_called_once()
+        self.assertTrue(final.connected)
+
+    def test_when_macos_stays_stuck_vpn_start_is_skipped_and_user_is_told(self):
+        self.network.side_effect = network_states(False)
+        self.quit_captive_assistant.return_value = True
+        stuck_both_paths = connection(InternetStatus.ONLINE, InternetStatus.BLOCKED)
+        self.use_client(
+            # 两轮：每轮一次仅直连检测 + 一次「开不了 VPN」之后的两路径如实复测
+            [
+                connection(InternetStatus.ONLINE, system=None),
+                stuck_both_paths,
+                connection(InternetStatus.ONLINE, system=None),
+                stuck_both_paths,
+            ],
+            ensure=connection(InternetStatus.ONLINE, system=None),
+        )
+        self.controller._set_restore_pending(True)
+
+        final = self.controller._run_cycle(self.context, self.managed)
+        self.controller._run_cycle(self.context, self.managed)
+
+        self.start_shadowrocket.assert_not_called()  # 没有默认网络时系统必定拒绝
+        self.assertEqual(self.quit_captive_assistant.call_count, 1)  # 冷却期内不反复打扰
+        self.assertEqual(self.reset.call_count, 1)
+        self.assertTrue(self.controller.vpn_restore_pending)
+        self.assertFalse(final.connected)  # 「仅直连通过」不能冒充恢复
+        self.assertFalse(final.recovered)
+        # 结论来自两路径如实复测（这里是桩给出的 degraded），并明确说明原因
+        self.assertTrue(final.message.startswith("degraded；macOS 尚未把校园网认定为可用网络"))
+        self.assertIn("请手动关闭", final.message)
+        self.assertEqual(final.message.count("macOS 尚未"), 1)
+
+    def test_stuck_system_network_is_repaired_even_when_no_vpn_restore_is_owed(self):
+        self.network.side_effect = network_states(False, True)
+        self.quit_captive_assistant.return_value = True
+        stuck = connection(InternetStatus.ONLINE, InternetStatus.BLOCKED)
+        self.use_client([stuck, online()])
+
+        final = self.controller._run_cycle(self.context, self.managed)
+
+        self.quit_captive_assistant.assert_called_once()
+        self.reset.assert_not_called()
+        self.start_shadowrocket.assert_not_called()
+        self.assertTrue(final.connected)
+        self.assertTrue(final.recovered)
+
+
 class DeadlockTests(unittest.TestCase):
     def setUp(self):
         self.events = []
@@ -156,7 +711,7 @@ class DeadlockTests(unittest.TestCase):
 
     def test_six_cycles_reset_then_immediately_verify(self):
         verified = Mock()
-        verified.ensure_connected.return_value = result()
+        verified.ensure_connected.return_value = connection()
         self.controller.client_factory = Mock(return_value=verified)
 
         with patch("szu_guardian.wifi.reset_wifi_interface") as reset:
@@ -166,7 +721,7 @@ class DeadlockTests(unittest.TestCase):
                 final = self.controller._handle_auth_deadlock(
                     self.context,
                     config(wifi_ssid="SZU_WLAN"),
-                    result(auth=AuthStatus.ACCEPTED),
+                    connection(auth=AuthStatus.ACCEPTED),
                 )
 
         reset.assert_called_once()
@@ -180,12 +735,13 @@ class DeadlockTests(unittest.TestCase):
                 self.controller._handle_auth_deadlock(
                     self.context,
                     config(wifi_ssid=""),
-                    result(auth=AuthStatus.ACCEPTED),
+                    connection(auth=AuthStatus.ACCEPTED),
                 )
         reset.assert_not_called()
 
     def test_system_online_does_not_count_as_campus_auth_deadlock(self):
-        current = result(InternetStatus.DEGRADED, AuthStatus.ACCEPTED)
+        # 系统路径在线、只有物理直连被拦：不是「整个网络不通」的僵局。
+        current = connection(InternetStatus.BLOCKED, InternetStatus.ONLINE)
         with patch("szu_guardian.wifi.reset_wifi_interface") as reset:
             for _ in range(6):
                 self.controller._handle_auth_deadlock(
@@ -201,304 +757,227 @@ class DeadlockTests(unittest.TestCase):
         self.controller._handle_auth_deadlock(
             self.context,
             config(wifi_ssid="SZU_WLAN"),
-            result(InternetStatus.ONLINE),
+            connection(InternetStatus.ONLINE, InternetStatus.ONLINE),
         )
         self.assertEqual(self.controller.auth_deadlock_count, 0)
 
 
-def shadowrocket_wedge(*, error_kind="dns"):
-    direct = path_report(InternetStatus.ONLINE)
-    kinds = (
-        error_kind
-        if isinstance(error_kind, (tuple, list))
-        else (error_kind, error_kind, error_kind)
-    )
-    system = PathReport(
-        path="system",
-        status=InternetStatus.UNKNOWN,
-        probes=tuple(
-            ProbeResult(
-                name,
-                f"https://{name.lower()}.test",
-                False,
-                error_kind,
-                error_kind=kind,
-            )
-            for name, kind in zip(("Apple", "Baidu", "Taobao"), kinds)
-        ),
-        latency_ms=10,
-    )
-    return ConnectionResult(
-        status=InternetStatus.DEGRADED,
-        message="物理直连正常，系统 DNS 失败",
-        direct_report=direct,
-        system_report=system,
-        latency_ms=20,
-    )
+class WiredModeTests(unittest.TestCase):
+    """2026-12-02：宿舍网线（USB LAN en6）+ 深澜会话过期的自动重连。
 
+    分派规则：网线有校园网 IPv4 → 只重新认证；网线在位无 IP → 重启有线网络
+    服务；网线不在 → 回退 Wi-Fi 逻辑。任何有线状态下都不碰 Wi-Fi。
+    """
 
-class ShadowrocketRecoveryTests(unittest.TestCase):
+    READY = WiredLink("en6", True, True)
+    NEEDS_DHCP = WiredLink("en6", False, True)
+
     def setUp(self):
-        self.events = []
-        self.controller = MonitorController(
-            lambda event: self.events.append(event), config
-        )
         self.context = _RunContext(1)
+        self.controller = MonitorController(lambda _event: None, config)
+        disable_recovery_delays(self)
+        assume_healthy_system_network(self)
 
-    def test_feature_is_opt_in(self):
-        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            for _ in range(3):
-                self.controller._handle_shadowrocket_transport_deadlock(
-                    self.context, config(), shadowrocket_wedge()
-                )
-        restart.assert_not_called()
-
-    def test_three_dns_cycles_restart_vpn_then_only_recheck(self):
+    def test_wired_with_ip_skips_all_link_actions_and_reauthenticates(self):
+        # 2026-12-02 13:40 事故的回归：用户切到纯网线后，守护试图打开 Wi-Fi
+        # 重连 SZU_WLAN，被迫手动暂停。网线在位且已有 IP 时绝不执行 Wi-Fi 命令。
         client = Mock()
-        client.check_connection.return_value = result(InternetStatus.ONLINE)
+        client.check_connection.return_value = connection()
+        client.ensure_connected.return_value = online()
         self.controller.client_factory = Mock(return_value=client)
 
         with (
-            patch("szu_guardian.vpn.restart_shadowrocket") as restart,
-            patch("szu_guardian.monitor.SHADOWROCKET_RECOVERY_SETTLE_SECONDS", 0),
+            patch("szu_guardian.wifi.recover_wifi") as wifi_recover,
+            patch("szu_guardian.wifi.reset_wifi_interface") as wifi_reset,
+            patch("szu_guardian.wired.recover_wired_link") as wired_recover,
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
         ):
-            restart.return_value.restarted = True
-            restart.return_value.message = "已重建"
-            for _ in range(3):
-                final = self.controller._handle_shadowrocket_transport_deadlock(
-                    self.context,
-                    config(shadowrocket_recovery=True),
-                    shadowrocket_wedge(),
-                )
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
 
-        restart.assert_called_once()
-        client.check_connection.assert_called_once()
-        client.ensure_connected.assert_not_called()
         self.assertTrue(final.connected)
-        self.assertTrue(final.recovered)
+        wifi_recover.assert_not_called()
+        wifi_reset.assert_not_called()
+        wired_recover.assert_not_called()  # 已有 IP：连有线链路动作都不需要
+        client.ensure_connected.assert_called_once()
 
-    def test_http_response_failure_does_not_restart_vpn(self):
-        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            for _ in range(3):
-                self.controller._handle_shadowrocket_transport_deadlock(
-                    self.context,
-                    config(shadowrocket_recovery=True),
-                    shadowrocket_wedge(error_kind="response"),
-                )
-        restart.assert_not_called()
-
-    def test_mixed_proxy_tls_and_timeout_failures_can_restart_vpn(self):
+    def test_wired_without_ip_bounces_service_then_authenticates(self):
         client = Mock()
-        client.check_connection.return_value = result(InternetStatus.ONLINE)
+        client.check_connection.return_value = connection()
+        client.ensure_connected.return_value = online()
         self.controller.client_factory = Mock(return_value=client)
 
         with (
-            patch("szu_guardian.vpn.restart_shadowrocket") as restart,
-            patch("szu_guardian.monitor.SHADOWROCKET_RECOVERY_SETTLE_SECONDS", 0),
+            patch("szu_guardian.wifi.recover_wifi") as wifi_recover,
+            patch("szu_guardian.wired.recover_wired_link") as wired_recover,
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.NEEDS_DHCP),
         ):
-            restart.return_value.restarted = True
-            restart.return_value.message = "已重建"
-            for _ in range(3):
-                final = self.controller._handle_shadowrocket_transport_deadlock(
-                    self.context,
-                    config(shadowrocket_recovery=True),
-                    shadowrocket_wedge(error_kind=("tls", "proxy", "timeout")),
-                )
+            wired_recover.return_value.changed = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
 
-        restart.assert_called_once()
         self.assertTrue(final.connected)
+        wired_recover.assert_called_once()
+        wifi_recover.assert_not_called()
 
-    def test_transport_wedge_uses_fast_retry_except_during_cooldown(self):
-        current = shadowrocket_wedge(error_kind=("tls", "proxy", "timeout"))
-        self.controller._shadowrocket_transport_failures = 1
-        self.assertEqual(
-            self.controller._next_wait_seconds(
-                config(shadowrocket_recovery=True), current
-            ),
-            20,
-        )
-        self.controller._last_shadowrocket_restart = time.monotonic()
-        self.assertEqual(
-            self.controller._next_wait_seconds(
-                config(shadowrocket_recovery=True), current
-            ),
-            5 * 60,
-        )
-
-    def test_failed_restart_stays_offline_and_obeys_cooldown(self):
+    def test_unplugged_cable_falls_back_to_wifi_logic(self):
         client = Mock()
+        client.check_connection.return_value = connection()
+        client.ensure_connected.return_value = online()
         self.controller.client_factory = Mock(return_value=client)
-        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            restart.return_value.restarted = False
-            restart.return_value.message = "启动失败"
+
+        with (
+            patch("szu_guardian.wifi.recover_wifi") as wifi_recover,
+            patch("szu_guardian.wifi.reset_wifi_interface") as wifi_reset,
+            patch("szu_guardian.wired.managed_wired_link", return_value=None),
+        ):
+            wifi_recover.return_value.changed = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        wifi_recover.assert_called_once()
+        wifi_reset.assert_not_called()
+
+    def test_wired_dispatch_failure_degrades_to_wifi_logic(self):
+        client = Mock()
+        client.check_connection.return_value = connection()
+        client.ensure_connected.return_value = online()
+        self.controller.client_factory = Mock(return_value=client)
+
+        with (
+            patch("szu_guardian.wifi.recover_wifi") as wifi_recover,
+            patch("szu_guardian.wifi.reset_wifi_interface") as wifi_reset,
+            patch(
+                "szu_guardian.wired.managed_wired_link",
+                side_effect=RuntimeError("networksetup 失败"),
+            ),
+        ):
+            wifi_recover.return_value.changed = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        wifi_recover.assert_called_once()
+        wifi_reset.assert_not_called()
+
+    def test_wired_with_ip_only_reverifies_when_auth_already_accepted(self):
+        # 链路未重建时重复登录没有意义：沿用「只重新验证公共互联网」的语义。
+        first = Mock()
+        first.check_connection.return_value = connection(auth=AuthStatus.ACCEPTED)
+        second = Mock()
+        second.check_connection.return_value = online()
+        self.controller.client_factory = Mock(side_effect=[first, second])
+
+        with (
+            patch("szu_guardian.monitor.RECOVERY_ATTEMPTS", 1),
+            patch("szu_guardian.monitor.RECOVERY_SETTLE_SECONDS", 0),
+            patch("szu_guardian.wifi.recover_wifi") as wifi_recover,
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+        ):
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        second.check_connection.assert_called_once()
+        second.ensure_connected.assert_not_called()
+        wifi_recover.assert_not_called()
+
+    def test_auth_deadlock_resets_wired_service_instead_of_wifi(self):
+        verified = Mock()
+        verified.ensure_connected.return_value = connection()
+        self.controller.client_factory = Mock(return_value=verified)
+
+        with (
+            patch("szu_guardian.wifi.reset_wifi_interface") as wifi_reset,
+            patch("szu_guardian.wired.reset_wired_interface") as wired_reset,
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+        ):
+            wired_reset.return_value.changed = True
+            wired_reset.return_value.message = "链路已重建"
             for _ in range(6):
-                final = self.controller._handle_shadowrocket_transport_deadlock(
+                final = self.controller._handle_auth_deadlock(
                     self.context,
-                    config(shadowrocket_recovery=True),
-                    shadowrocket_wedge(),
+                    config(wifi_ssid="SZU_WLAN"),
+                    connection(auth=AuthStatus.ACCEPTED),
                 )
 
-        restart.assert_called_once()  # 第二组三轮处于冷却期
-        client.check_connection.assert_not_called()
-        self.assertFalse(final.connected)
-        self.assertIn("冷却", final.message)
+        wired_reset.assert_called_once()
+        wifi_reset.assert_not_called()
+        verified.ensure_connected.assert_called_once()
+        self.assertEqual(self.controller.auth_deadlock_count, 0)
+        self.assertFalse(final.connected)  # 重置与重新获得 IP 都不是在线证据
 
-    def test_auth_evidence_covers_cycles_where_direct_dns_flaps(self):
-        """11-24 22:13 形态：认证刚被接受，随后直连 DNS 失败、VPN 503/TLS EOF。"""
-        client = Mock()
-        client.check_connection.return_value = result(InternetStatus.ONLINE)
-        self.controller.client_factory = Mock(return_value=client)
-        self.controller.environment_provider = lambda: (("en0", "172.28.172.96"),)
-
-        wedged = ConnectionResult(
-            status=InternetStatus.UNKNOWN,
-            message="双路径均未通过",
-            direct_report=PathReport(
-                path="direct",
-                status=InternetStatus.UNKNOWN,
-                probes=(),
-                latency_ms=0,
-                setup_error="无法直连解析 net.szu.edu.cn",
-            ),
-            system_report=PathReport(
-                path="system",
-                status=InternetStatus.UNKNOWN,
-                probes=tuple(
-                    ProbeResult(
-                        name,
-                        f"https://{name.lower()}.test",
-                        False,
-                        kind,
-                        error_kind=kind,
-                    )
-                    for name, kind in (
-                        ("Apple", "tls"),
-                        ("Baidu", "proxy"),
-                        ("Taobao", "proxy"),
-                    )
-                ),
-                latency_ms=20,
-            ),
-            latency_ms=30,
-            auth_status=AuthStatus.ACCEPTED,
-            auth_client_ip="172.28.172.96",
-        )
+    def test_wired_deadlock_escalates_even_without_managed_ssid(self):
+        # 只插网线、没配置 Wi-Fi SSID 也会升级重置有线服务。
+        verified = Mock()
+        verified.ensure_connected.return_value = connection()
+        self.controller.client_factory = Mock(return_value=verified)
 
         with (
-            patch("szu_guardian.vpn.restart_shadowrocket") as restart,
-            patch("szu_guardian.monitor.SHADOWROCKET_RECOVERY_SETTLE_SECONDS", 0),
+            patch("szu_guardian.wifi.reset_wifi_interface") as wifi_reset,
+            patch("szu_guardian.wired.reset_wired_interface") as wired_reset,
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
         ):
-            restart.return_value.restarted = True
-            restart.return_value.message = "已重建"
-            for _ in range(3):
-                final = self.controller._handle_shadowrocket_transport_deadlock(
+            wired_reset.return_value.changed = True
+            wired_reset.return_value.message = "链路已重建"
+            for _ in range(6):
+                self.controller._handle_auth_deadlock(
                     self.context,
-                    config(shadowrocket_recovery=True),
-                    wedged,
+                    config(wifi_ssid=""),
+                    connection(auth=AuthStatus.ACCEPTED),
                 )
 
-        restart.assert_called_once()
+        wired_reset.assert_called_once()
+        wifi_reset.assert_not_called()
+
+    def test_system_stuck_nudge_restarts_wired_service(self):
+        # 直连已通但 macOS 无默认网络：关窗无效时重启有线网络服务（而非 Wi-Fi）。
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        events = []
+        controller = MonitorController(
+            lambda event: events.append(event),
+            config,
+            restore_state_path=Path(directory.name) / "vpn-restore.pending",
+        )
+        context = _RunContext(1)
+        managed_cfg = config(shadowrocket_recovery=True, wifi_ssid="SZU_WLAN")
+        client = Mock()
+        client.check_connection.side_effect = [
+            connection(InternetStatus.ONLINE, system=None),
+            online(),
+        ]
+        client.ensure_connected.return_value = connection(
+            InternetStatus.ONLINE, system=None
+        )
+        controller.client_factory = Mock(return_value=client)
+        controller._set_restore_pending(True)
+
+        with (
+            patch("szu_guardian.monitor.CAPTIVE_SHEET_GRACE_SECONDS", 0),
+            patch("szu_guardian.monitor.VPN_RESUME_SETTLE_SECONDS", 0),
+            patch(
+                "szu_guardian.vpn.start_shadowrocket",
+                return_value=VpnActionResult(ok=True, message="已重新开启", changed=True),
+            ),
+            patch(
+                "szu_guardian.vpn.stop_shadowrocket",
+                return_value=VpnActionResult(ok=True, message="本来就未连接"),
+            ),
+            patch("szu_guardian.system_network.quit_captive_assistant", return_value=False),
+            patch(
+                "szu_guardian.system_network.has_default_network",
+                side_effect=network_states(False, True),
+            ),
+            patch("szu_guardian.wifi.reset_wifi_interface") as wifi_reset,
+            patch("szu_guardian.wired.reset_wired_interface") as wired_reset,
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+        ):
+            wired_reset.return_value.changed = True
+            wired_reset.return_value.message = "链路已重建"
+            final = controller._run_cycle(context, managed_cfg)
+
+        wifi_reset.assert_not_called()
+        wired_reset.assert_called_once()
+        client.ensure_connected.assert_called_once()  # 有线服务重启后的重新验证
         self.assertTrue(final.connected)
-
-    def test_recent_acceptance_counts_when_later_cycles_cannot_reauthenticate(self):
-        controller = MonitorController(
-            lambda _event: None,
-            config,
-            environment_provider=lambda: (("en0", "172.28.172.96"),),
-        )
-        controller._last_auth_accepted_at = time.monotonic() - 60
-        later_cycle = replace(
-            shadowrocket_wedge(),
-            auth_status=AuthStatus.NOT_ATTEMPTED,
-            auth_client_ip="",
-        )
-        later_cycle = replace(
-            later_cycle,
-            direct_report=PathReport(
-                path="direct",
-                status=InternetStatus.UNKNOWN,
-                probes=(),
-                latency_ms=0,
-                setup_error="无法直连解析 net.szu.edu.cn",
-            ),
-        )
-        self.assertTrue(controller._campus_link_evidence(later_cycle))
-        self.assertTrue(
-            controller._shadowrocket_transport_wedged(
-                config(shadowrocket_recovery=True), later_cycle
-            )
-        )
-
-    def test_expired_auth_evidence_does_not_restart_vpn(self):
-        controller = MonitorController(
-            lambda _event: None,
-            config,
-            environment_provider=lambda: (("en0", "172.28.172.96"),),
-        )
-        controller._last_auth_accepted_at = time.monotonic() - 3600
-        cycle = replace(
-            shadowrocket_wedge(),
-            auth_status=AuthStatus.NOT_ATTEMPTED,
-            auth_client_ip="",
-            direct_report=PathReport(
-                path="direct",
-                status=InternetStatus.UNKNOWN,
-                probes=(),
-                latency_ms=0,
-                setup_error="无法直连解析 net.szu.edu.cn",
-            ),
-        )
-        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            for _ in range(4):
-                controller._handle_shadowrocket_transport_deadlock(
-                    self.context, config(shadowrocket_recovery=True), cycle
-                )
-        restart.assert_not_called()
-
-    def test_no_vpn_restart_when_physical_link_disappeared(self):
-        controller = MonitorController(
-            lambda _event: None,
-            config,
-            environment_provider=lambda: (),
-        )
-        controller._last_auth_accepted_at = time.monotonic() - 60
-        wedged = replace(
-            shadowrocket_wedge(),
-            auth_status=AuthStatus.NOT_ATTEMPTED,
-            auth_client_ip="",
-            direct_report=PathReport(
-                path="direct",
-                status=InternetStatus.UNKNOWN,
-                probes=(),
-                latency_ms=0,
-                setup_error="未找到可钉定的校园网物理网卡",
-            ),
-        )
-        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            for _ in range(4):
-                controller._handle_shadowrocket_transport_deadlock(
-                    self.context, config(shadowrocket_recovery=True), wedged
-                )
-        restart.assert_not_called()
-
-    def test_stop_after_vpn_restart_suppresses_further_probe(self):
-        self.controller.client_factory = Mock()
-        with patch("szu_guardian.vpn.restart_shadowrocket") as restart:
-            restart.return_value.restarted = True
-            restart.return_value.message = "已重建"
-            restart.side_effect = lambda **_kwargs: (
-                self.context.stop_event.set(),
-                restart.return_value,
-            )[1]
-            for _ in range(3):
-                final = self.controller._handle_shadowrocket_transport_deadlock(
-                    self.context,
-                    config(shadowrocket_recovery=True),
-                    shadowrocket_wedge(),
-                )
-
-        self.controller.client_factory.assert_not_called()
-        self.assertFalse(final.connected)
+        self.assertIn("重启有线网络服务", " ".join(event.message for event in events))
 
 
 class NetworkEnvironmentWatchTests(unittest.TestCase):
@@ -573,16 +1052,33 @@ class LifecycleTests(unittest.TestCase):
         controller.stop()
         self.assertEqual(stopped, [1, 2])
 
+    def test_restart_does_not_forget_vpn_that_guardian_turned_off(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        controller = MonitorController(
+            lambda _event: None,
+            config,
+            restore_state_path=Path(directory.name) / "vpn-restore.pending",
+        )
+        controller._run_loop = lambda context: context.stop_event.wait(2)
+        controller._set_restore_pending(True)
+
+        controller.start()
+        controller.restart()
+
+        self.assertTrue(controller.vpn_restore_pending)
+        controller.stop()
+
     def test_stop_suppresses_success_from_inflight_network_request(self):
         events = []
         controller = MonitorController(lambda event: events.append(event), config)
 
-        def stop_and_return(_config, progress_callback=None):
+        def stop_and_return(_config, include_system=True):
             controller.stop()
-            return result(InternetStatus.ONLINE)
+            return connection(InternetStatus.ONLINE, InternetStatus.ONLINE)
 
         client = Mock()
-        client.ensure_connected.side_effect = stop_and_return
+        client.check_connection.side_effect = stop_and_return
         with patch.object(controller, "client_factory", return_value=client):
             controller.start()
             controller._thread.join(timeout=3)
