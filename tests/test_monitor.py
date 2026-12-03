@@ -980,6 +980,317 @@ class WiredModeTests(unittest.TestCase):
         self.assertIn("重启有线网络服务", " ".join(event.message for event in events))
 
 
+class RecoveryLadderTests(unittest.TestCase):
+    """修复阶梯：有线有 IP → 直接认证；缺 IP → 重启服务；修不好 → 切 Wi-Fi。
+
+    这些用例验证「一次只管理一条链路」的状态机与阶梯顺序。
+    """
+
+    READY = WiredLink("en6", True, True)
+    NEEDS_DHCP = WiredLink("en6", False, True)
+
+    def setUp(self):
+        self.context = _RunContext(1)
+        self.events = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_path = Path(directory.name) / "link-state.json"
+        self.controller = MonitorController(
+            lambda event: self.events.append(event),
+            config,
+            restore_state_path=Path(directory.name) / "vpn-restore.pending",
+            link_state_path=self.state_path,
+        )
+        disable_recovery_delays(self)
+        assume_healthy_system_network(self)
+
+    def use_client(self, checks=None, ensure=None):
+        client = Mock()
+        if checks is not None:
+            client.check_connection.side_effect = checks
+        if ensure is not None:
+            client.ensure_connected.side_effect = ensure
+        self.controller.client_factory = Mock(return_value=client)
+        # 钉定 Wi-Fi 后 _build_client 会构造真实客户端；测试里一并替换，
+        # 保证任何分支都用假客户端、不触碰真实网络。
+        self.controller._build_client = Mock(return_value=client)
+        return client
+
+    def messages(self):
+        return " ".join(event.message for event in self.events)
+
+    def test_wired_with_ip_authenticates_without_touching_any_link(self):
+        client = self.use_client(
+            checks=[connection()], ensure=[online()]
+        )
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+            patch("szu_guardian.wired.recover_wired_link") as recover,
+            patch("szu_guardian.wired.reset_wired_interface") as reset,
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+        ):
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        recover.assert_not_called()
+        reset.assert_not_called()
+        wifi.assert_not_called()
+        client.ensure_connected.assert_called_once()
+
+    def test_missing_ip_bounces_service_before_authenticating(self):
+        self.use_client(checks=[connection()], ensure=[online()])
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.NEEDS_DHCP),
+            patch("szu_guardian.wired.recover_wired_link") as recover,
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+        ):
+            recover.return_value.changed = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        recover.assert_called_once()
+        wifi.assert_not_called()
+
+    def test_wired_that_still_fails_is_reset_then_escalates_to_wifi(self):
+        # ①+③ 都失败 → ④ 切 Wi-Fi 并钉定 Wi-Fi 接口，后续不再碰有线。
+        self.use_client(
+            checks=[connection()],
+            ensure=[connection(), connection(), online(), online()],
+        )
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+            patch("szu_guardian.wired.reset_wired_interface") as reset,
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+            patch("szu_guardian.wifi.find_wifi_interface", return_value="en0"),
+            patch("szu_guardian.monitor.RECOVERY_ATTEMPTS", 1),
+        ):
+            reset.return_value.changed = True
+            wifi.return_value.changed = True
+            wifi.return_value.ready = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        reset.assert_called_once()
+        wifi.assert_called_once()
+        self.assertEqual(self.controller.pinned_interface, "en0")
+        self.assertIn("已切换到 Wi-Fi", self.messages())
+
+    def test_no_ssid_never_fabricates_a_wifi_fallback(self):
+        self.use_client(checks=[connection()], ensure=[connection()])
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+            patch("szu_guardian.wired.reset_wired_interface") as reset,
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+            patch("szu_guardian.wifi.find_wifi_interface", return_value="en0"),
+            patch("szu_guardian.monitor.RECOVERY_ATTEMPTS", 1),
+        ):
+            reset.return_value.changed = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid=""))
+
+        self.assertFalse(final.connected)
+        wifi.assert_not_called()
+        self.assertEqual(self.controller.pinned_interface, "")
+
+    def test_pinned_wifi_skips_wired_steps_inside_fallback_window(self):
+        self.controller._pinned_interface = "en0"
+        self.controller._wifi_fallback_until = time.monotonic() + 600
+        self.controller._wired_signature_at_pin = ("en6", "")
+        self.use_client(checks=[connection()], ensure=[online()])
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+            patch("szu_guardian.wired.reset_wired_interface") as reset,
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+            patch("szu_guardian.monitor.RECOVERY_ATTEMPTS", 1),
+        ):
+            wifi.return_value.changed = True
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        reset.assert_not_called()  # 窗口内不反复重置有线服务
+        wifi.assert_called_once()
+
+    def test_pinned_wifi_releases_when_wired_link_is_replaced(self):
+        self.controller._pinned_interface = "en0"
+        self.controller._wifi_fallback_until = time.monotonic() + 600
+        # 切走时记录的是旧地址；现在有线拿到了新 IP → 应该回去试有线。
+        self.controller._wired_signature_at_pin = ("en6", "172.31.72.9")
+        self.use_client(checks=[connection()], ensure=[online()])
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+            patch("szu_guardian.monitor.RECOVERY_ATTEMPTS", 1),
+        ):
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        wifi.assert_not_called()  # 有线换过地址 → 直接回有线认证
+        self.assertEqual(self.controller.pinned_interface, "")
+        self.assertIn("已结束 Wi-Fi 兜底", self.messages())
+
+    def test_fallback_window_expiry_returns_to_wired(self):
+        self.controller._pinned_interface = "en0"
+        self.controller._wifi_fallback_until = time.monotonic() - 1
+        self.use_client(checks=[connection()], ensure=[online()])
+        with (
+            patch("szu_guardian.wired.managed_wired_link", return_value=self.READY),
+            patch("szu_guardian.wifi.recover_wifi") as wifi,
+            patch("szu_guardian.monitor.RECOVERY_ATTEMPTS", 1),
+        ):
+            final = self.controller._run_cycle(self.context, config(wifi_ssid="SZU_WLAN"))
+
+        self.assertTrue(final.connected)
+        wifi.assert_not_called()
+        self.assertEqual(self.controller.pinned_interface, "")
+
+    def test_pin_survives_guardian_restart(self):
+        self.controller._pinned_interface = "en0"
+        self.controller._wifi_fallback_until = time.monotonic() + 600
+        self.controller._save_link_state()
+
+        fresh = MonitorController(
+            lambda _event: None,
+            config,
+            link_state_path=self.state_path,
+        )
+        fresh._load_link_state()
+        self.assertEqual(fresh.pinned_interface, "en0")
+        self.assertTrue(fresh.wifi_fallback_active)
+
+    def test_expired_pin_is_dropped_on_restart(self):
+        import json
+
+        self.state_path.write_text(
+            json.dumps({"pinned_interface": "en0", "wifi_fallback_until": time.time() - 5}),
+            encoding="utf-8",
+        )
+        fresh = MonitorController(
+            lambda _event: None,
+            config,
+            link_state_path=self.state_path,
+        )
+        fresh._load_link_state()
+        self.assertEqual(fresh.pinned_interface, "")
+        self.assertFalse(fresh.wifi_fallback_active)
+
+    def test_pinned_client_pins_direct_route_to_wifi(self):
+        self.controller._pinned_interface = "en0"
+        self.controller._wifi_fallback_until = time.monotonic() + 600
+        client = self.controller._build_client()
+        with patch(
+            "szu_guardian.direct_network.DirectRoute.discover"
+        ) as discover:
+            client.route_factory()
+
+        discover.assert_called_once_with(interface="en0")
+
+
+class VpnSemanticsFixTests(unittest.TestCase):
+    """v2.5.0 修复：账号被拒时不该牺牲 VPN；僵局重置不绕过暂停窗口。"""
+
+    def setUp(self):
+        self.context = _RunContext(1)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.events = []
+        self.controller = MonitorController(
+            lambda event: self.events.append(event),
+            config,
+            restore_state_path=Path(directory.name) / "vpn-restore.pending",
+            link_state_path=Path(directory.name) / "link-state.json",
+        )
+        disable_recovery_delays(self)
+        assume_healthy_system_network(self)
+
+    def messages(self):
+        return " ".join(event.message for event in self.events)
+
+    def start_vpn_patches(self):
+        for target, kwargs in (
+            (
+                "szu_guardian.vpn.stop_shadowrocket",
+                {"return_value": VpnActionResult(ok=True, message="已关闭", changed=True)},
+            ),
+            (
+                "szu_guardian.vpn.start_shadowrocket",
+                {"return_value": VpnActionResult(ok=True, message="已开启", changed=True)},
+            ),
+        ):
+            patcher = patch(target, **kwargs)
+            mock = patcher.start()
+            self.addCleanup(patcher.stop)
+            yield mock
+
+    def test_rejected_credentials_never_pause_vpn(self):
+        stop = patch(
+            "szu_guardian.vpn.stop_shadowrocket",
+            return_value=VpnActionResult(ok=True, message="已关闭", changed=True),
+        ).start()
+        self.addCleanup(patch.stopall)
+        client = Mock()
+        client.check_connection.return_value = connection(auth=AuthStatus.REJECTED)
+        self.controller.client_factory = Mock(return_value=client)
+        managed = config(shadowrocket_recovery=True, direct_mode=True)
+
+        final = self.controller._run_cycle(self.context, managed)
+
+        self.assertEqual(final.auth_status, AuthStatus.REJECTED)
+        self.assertFalse(self.controller.vpn_restore_pending)
+        stop.assert_not_called()
+
+    def test_pending_vpn_is_restored_after_rejection(self):
+        stop = patch(
+            "szu_guardian.vpn.stop_shadowrocket",
+            return_value=VpnActionResult(ok=True, message="已关闭", changed=True),
+        ).start()
+        self.addCleanup(patch.stopall)
+        start = patch(
+            "szu_guardian.vpn.start_shadowrocket",
+            return_value=VpnActionResult(ok=True, message="已开启", changed=True),
+        ).start()
+        self.controller._set_restore_pending(True)
+        client = Mock()
+        client.check_connection.return_value = connection(auth=AuthStatus.REJECTED)
+        self.controller.client_factory = Mock(return_value=client)
+
+        final = self.controller._run_cycle(
+            self.context, config(shadowrocket_recovery=True, direct_mode=True)
+        )
+
+        start.assert_called_once()
+        stop.assert_not_called()
+        self.assertFalse(self.controller.vpn_restore_pending)
+        self.assertIn("已重新开启 Shadowrocket", final.message)
+
+    def test_deadlock_reset_pauses_vpn_first(self):
+        stop = patch(
+            "szu_guardian.vpn.stop_shadowrocket",
+            return_value=VpnActionResult(ok=True, message="已关闭", changed=True),
+        ).start()
+        self.addCleanup(patch.stopall)
+        patch(
+            "szu_guardian.vpn.start_shadowrocket",
+            return_value=VpnActionResult(ok=True, message="已开启", changed=True),
+        ).start()
+        patch("szu_guardian.wired.managed_wired_link", return_value=WiredLink("en6", True, True)).start()
+        reset = patch("szu_guardian.wired.reset_wired_interface").start()
+        reset.return_value.changed = True
+        reset.return_value.message = "链路已重建"
+        client = Mock()
+        client.ensure_connected.return_value = connection()
+        # 暂停 VPN 后会做一次直连复查；它必须仍未通过，才能走到重置那一步。
+        client.check_connection.return_value = connection()
+        self.controller.client_factory = Mock(return_value=client)
+        managed = config(shadowrocket_recovery=True, direct_mode=True, wifi_ssid="SZU_WLAN")
+
+        for _ in range(6):
+            self.controller._handle_auth_deadlock(
+                self.context, managed, connection(auth=AuthStatus.ACCEPTED)
+            )
+
+        stop.assert_called_once()  # 重置之前先关 VPN
+        reset.assert_called_once()
+
+
 class NetworkEnvironmentWatchTests(unittest.TestCase):
     def test_ip_change_interrupts_long_wait_immediately(self):
         events = []

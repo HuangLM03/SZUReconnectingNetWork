@@ -709,12 +709,26 @@ class DirectRoute:
     _cache: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
-    def discover(cls) -> "DirectRoute":
+    def discover(cls, interface: str = "") -> "DirectRoute":
+        """挑选可钉定的物理网卡。
+
+        interface 非空时只允许该接口——链路状态机在「有线修复失败、已切到
+        Wi-Fi」后用它把后续所有检测和认证钉定在 Wi-Fi 上，不会因为坏掉的
+        有线接口还挂着旧 IP 而被优先选中。
+        """
         try:
             adapter_configs = discover_adapter_configs()
         except (OSError, subprocess.SubprocessError) as exc:
             raise DirectNetworkError(f"无法枚举物理网卡：{exc}") from exc
 
+        if interface:
+            adapter_configs = [
+                config for config in adapter_configs if config.interface == interface
+            ]
+            if not adapter_configs:
+                raise DirectNetworkError(
+                    f"接口 {interface} 当前没有可用的 IPv4，无法作为直连出口"
+                )
         wifi_device = "" if sys.platform == "win32" else macos_wifi_device()
         adapter_configs.sort(
             key=lambda config: _adapter_preference(config, wifi_device)

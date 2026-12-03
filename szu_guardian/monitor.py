@@ -30,6 +30,11 @@ SYSTEM_STUCK = "macOS 尚未把校园网认定为可用网络"
 SYSTEM_STUCK_HINT = SYSTEM_STUCK + "；若屏幕上有系统弹出的校园网登录窗口，请手动关闭"
 # 记录「守护关过 Shadowrocket、还没开回去」，守护重启后仍能补上这一次恢复。
 RESTORE_STATE_FILENAME = "vpn-restore.pending"
+# 记录当前选定的链路（wired / wifi / auto）与 Wi-Fi 兜底窗口，跨守护重启保留。
+LINK_STATE_FILENAME = "link-state.json"
+# 有线彻底修不好而切到 Wi-Fi 后，先在这段时间内直接用 Wi-Fi，
+# 不再每轮都去重置有线服务（否则每 5 分钟断一次网）。
+WIFI_FALLBACK_MINUTES = 30
 
 
 def network_environment_fingerprint() -> tuple[tuple[str, str], ...]:
@@ -72,12 +77,14 @@ class MonitorController:
         client_factory: Callable[[], NetworkClient] = NetworkClient,
         environment_provider: Callable[[], tuple[tuple[str, str], ...]] = network_environment_fingerprint,
         restore_state_path: Path | None = None,
+        link_state_path: Path | None = None,
     ):
         self.event_callback = event_callback
         self.config_provider = config_provider
         self.client_factory = client_factory
         self.environment_provider = environment_provider
         self._restore_state_path = restore_state_path
+        self._link_state_path = link_state_path
         self._thread: threading.Thread | None = None
         self._context: _RunContext | None = None
         self._lock = threading.Lock()
@@ -89,6 +96,13 @@ class MonitorController:
         self._vpn_restore_pending = False
         self._last_vpn_resume_failure: float | None = None
         self._last_system_nudge: float | None = None
+        # 链路状态机："" 表示自动（按校园有线 > 校园无线排序），
+        # 非空表示本轮强制钉定在该接口（有线修复失败后切到 Wi-Fi）。
+        self._pinned_interface = ""
+        # 切到 Wi-Fi 的兜底窗口截止时刻（monotonic）；0 表示没有窗口。
+        self._wifi_fallback_until = 0.0
+        # 切走时的有线签名 (接口名, 校园网 IP)，用于判断有线是否真的换了地址。
+        self._wired_signature_at_pin: tuple[str, str] = ("", "")
 
     @property
     def running(self) -> bool:
@@ -122,6 +136,7 @@ class MonitorController:
             self._last_system_nudge = None
             # 改设置 / 暂停后继续都会重启监控，不能丢掉还没补上的 VPN 恢复。
             self._vpn_restore_pending = self._read_restore_pending()
+            self._load_link_state()
             self._thread = threading.Thread(
                 target=self._run_loop,
                 args=(context,),
@@ -250,7 +265,7 @@ class MonitorController:
         )
         client = None
         try:
-            client = self.client_factory()
+            client = self._build_client()
             initial = client.check_connection(
                 config, include_system=self._include_system_path()
             )
@@ -274,10 +289,14 @@ class MonitorController:
                     initial = self._exception_result(config, exc)
 
         first_check_connected = initial.connected
+        # 账号被明确拒绝（密码错、套餐到期）时任何链路修复都无意义，
+        # 但已经为它关掉的 VPN 必须开回去——否则一次密码错误会让代理永久停摆。
+        if initial.auth_status == AuthStatus.REJECTED:
+            return self._restore_vpn_after_rejection(context, config, initial, progress)
+
         if not (
             initial.connected
             or initial.status == InternetStatus.DEGRADED
-            or initial.auth_status == AuthStatus.REJECTED
         ):
             initial = self._recover_and_retry(context, config, initial, progress)
         if not self._vpn_restore_pending:
@@ -306,12 +325,41 @@ class MonitorController:
             return False
         if not (config.shadowrocket_recovery and config.direct_mode):
             return False
+        # 账号被明确拒绝：重连不会有结果，不该为此牺牲用户的代理。
+        if result.auth_status == AuthStatus.REJECTED:
+            return False
         direct = result.direct_report
         # 物理直连正常、只是经 VPN 不通：刚重新开启过却仍不通时进入冷却，
         # 不反复开关；真正的断网（直连也不通）不受冷却限制。
         if direct and direct.status == InternetStatus.ONLINE and self._in_vpn_cooldown():
             return False
         return True
+
+    def _restore_vpn_after_rejection(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        result: ConnectionResult,
+        progress,
+    ) -> ConnectionResult:
+        """密码错误这类永久拒绝：不修链路，但把守关过的 VPN 补开。"""
+        if not self._vpn_restore_pending:
+            return result
+        from .vpn import start_shadowrocket
+
+        started = start_shadowrocket(sleeper=lambda seconds: self._pause(context, seconds))
+        if started.ok:
+            self._set_restore_pending(False)
+            progress("校园网账号被拒绝，重连无意义；已重新开启 Shadowrocket")
+        return replace(
+            result,
+            message=result.message
+            + (
+                "；已重新开启 Shadowrocket"
+                if started.ok
+                else f"；无法重新开启 Shadowrocket：{started.message}"
+            ),
+        )
 
     def _pause_vpn(self, context: _RunContext, progress) -> None:
         from .vpn import stop_shadowrocket
@@ -413,7 +461,7 @@ class MonitorController:
     ) -> ConnectionResult:
         """两条路径都重新检测；复测没完成就不能声称系统路径已验证。"""
         try:
-            return self.client_factory().check_connection(config)
+            return self._build_client().check_connection(config)
         except Exception as exc:
             return replace(
                 fallback,
@@ -511,7 +559,7 @@ class MonitorController:
         if not reset.changed or context.stop_event.is_set():
             return result
         try:
-            rechecked = self.client_factory().ensure_connected(
+            rechecked = self._build_client().ensure_connected(
                 config,
                 progress_callback=progress,
                 include_system=self._include_system_path(),
@@ -547,7 +595,7 @@ class MonitorController:
         if not reset.changed or context.stop_event.is_set():
             return result
         try:
-            rechecked = self.client_factory().ensure_connected(
+            rechecked = self._build_client().ensure_connected(
                 config,
                 progress_callback=progress,
                 include_system=self._include_system_path(),
@@ -617,6 +665,158 @@ class MonitorController:
         except Exception:
             return None
 
+    # ------------------------------------------------------------------
+    # 链路状态机：一次只管理一条链路（校园有线优先，修不好才切 Wi-Fi）
+
+    def _wifi_fallback_active(self) -> bool:
+        return bool(
+            self._pinned_interface
+            and self._wifi_fallback_until
+            and time.monotonic() < self._wifi_fallback_until
+        )
+
+    def _wifi_interface(self) -> str:
+        from .wifi import find_wifi_interface
+
+        try:
+            return find_wifi_interface() or ""
+        except Exception:
+            return ""
+
+    def _pin_to_wifi(self, context: _RunContext, progress) -> bool:
+        """有线彻底修不好：切到 Wi-Fi，并把后续检测/认证钉定在 Wi-Fi 接口。"""
+        interface = self._wifi_interface()
+        if not interface:
+            progress("未找到 Wi-Fi 网卡，无法回退到 Wi-Fi")
+            return False
+        from .wired import managed_wired_link
+
+        try:
+            link = managed_wired_link()
+        except Exception:
+            link = None
+        self._wired_signature_at_pin = (
+            (link.interface, link.campus_ip) if link is not None else ("", "")
+        )
+        self._pinned_interface = interface
+        self._wifi_fallback_until = time.monotonic() + WIFI_FALLBACK_MINUTES * 60
+        self._save_link_state()
+        progress(
+            f"有线网络未能恢复，已切换到 Wi-Fi（{interface}）；"
+            f"{WIFI_FALLBACK_MINUTES} 分钟内优先使用 Wi-Fi"
+        )
+        return True
+
+    def _release_link_pin(self, progress) -> None:
+        if not self._pinned_interface:
+            return
+        self._pinned_interface = ""
+        self._wifi_fallback_until = 0.0
+        self._wired_signature_at_pin = ("", "")
+        self._save_link_state()
+        progress("已结束 Wi-Fi 兜底，重新按校园有线优先选路")
+
+    def _expire_wifi_fallback_if_due(self, progress) -> None:
+        if (
+            self._pinned_interface
+            and self._wifi_fallback_until
+            and time.monotonic() >= self._wifi_fallback_until
+        ):
+            self._release_link_pin(progress)
+
+    def _wired_link_really_changed(self) -> bool:
+        """兜底窗口内有线接口换过地址（重插 / 新租约）就该回去试有线。
+
+        判据是「接口名或校园网 IP 与切走时记录的不同」，而不是「有线还在」——
+        否则每轮都会误判成变化，兜底窗口形同虚设。
+        """
+        from .wired import managed_wired_link
+
+        try:
+            link = managed_wired_link()
+        except Exception:
+            return False
+        if link is None or not link.has_campus_ipv4:
+            return False
+        return (link.interface, link.campus_ip) != self._wired_signature_at_pin
+
+    def _build_client(self) -> NetworkClient:
+        """按当前链路状态构造客户端；全局唯一入口，测试可整体替换。"""
+        if not self._pinned_interface:
+            return self.client_factory()
+        from .direct_network import DirectRoute
+
+        pinned = self._pinned_interface
+        return NetworkClient(route_factory=lambda: DirectRoute.discover(interface=pinned))
+
+    def _load_link_state(self) -> None:
+        path = self._link_state_path
+        self._pinned_interface = ""
+        self._wifi_fallback_until = 0.0
+        self._wired_signature_at_pin = ("", "")
+        if path is None:
+            return
+        try:
+            import json
+
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            pinned = str(payload.get("pinned_interface") or "")
+            until = float(payload.get("wifi_fallback_until") or 0)
+            signature = payload.get("wired_signature") or ["", ""]
+        except (OSError, ValueError, TypeError):
+            return
+        if not pinned:
+            return
+        remaining = until - time.time()
+        if remaining <= 0:
+            # 窗口在守护停止期间已经过期，下次按自动选路。
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        self._pinned_interface = pinned
+        self._wifi_fallback_until = time.monotonic() + remaining
+        self._wired_signature_at_pin = (
+            str(signature[0]) if len(signature) > 0 else "",
+            str(signature[1]) if len(signature) > 1 else "",
+        )
+
+    def _save_link_state(self) -> None:
+        path = self._link_state_path
+        if path is None:
+            return
+        try:
+            if not self._pinned_interface:
+                path.unlink(missing_ok=True)
+                return
+            import json
+
+            remaining = max(0.0, self._wifi_fallback_until - time.monotonic())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "pinned_interface": self._pinned_interface,
+                        "wifi_fallback_until": time.time() + remaining,
+                        "wired_signature": list(self._wired_signature_at_pin),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except OSError:
+            # 状态文件写不进去只影响守护重启后的记忆，不影响本轮恢复。
+            pass
+
+    @property
+    def pinned_interface(self) -> str:
+        return self._pinned_interface
+
+    @property
+    def wifi_fallback_active(self) -> bool:
+        return self._wifi_fallback_active()
+
     def _recover_and_retry(
         self,
         context: _RunContext,
@@ -624,78 +824,211 @@ class MonitorController:
         initial: ConnectionResult,
         progress,
     ) -> ConnectionResult:
-        from .wifi import recover_wifi
+        """单条链路的修复阶梯；一次只管理一条链路。
 
+        ① 有线在位且有校园网 IPv4 → 直接重新认证（最常见的会话过期）
+        ② 有线在位但缺 IPv4     → 重启有线网络服务拿回 DHCP，再认证
+        ③ 有线认证后公网仍不通   → 强制重置有线服务（要求 IP 更换），再认证
+        ④ 有线彻底修不好且有 SSID → 切 Wi-Fi，钉定 Wi-Fi 重新认证
+        ⑤ 全失败                → 保持离线，VPN 保持关闭
+
+        已在 Wi-Fi 兜底窗口内时跳过 ①–③，直接做 ④，避免每轮重置有线服务。
+        """
         latest = initial
         for attempt in range(1, RECOVERY_ATTEMPTS + 1):
             if context.stop_event.is_set():
                 return latest
-            link_changed = False
-            wired = self._managed_wired_link()
-            if wired is not None:
-                # 网线在位：绝不触碰 Wi-Fi。接口已有校园网 IPv4 时连链路动作
-                # 都不需要，直接重新认证——宿舍深澜会话过期就是这种形态。
-                if not wired.has_campus_ipv4:
-                    from .wired import recover_wired_link
 
-                    try:
-                        recovered = recover_wired_link(
-                            progress_callback=progress,
-                            sleeper=lambda seconds: self._pause(context, seconds),
-                            cancel_check=context.stop_event.is_set,
-                        )
-                        link_changed = recovered.changed
-                    except Exception as exc:
-                        progress(f"有线链路恢复出错：{self._brief_error(exc)}")
-            elif config.wifi_ssid:
-                try:
-                    wifi = recover_wifi(
-                        config.wifi_ssid,
-                        progress_callback=progress,
-                        sleeper=lambda seconds: self._pause(context, seconds),
-                        cancel_check=context.stop_event.is_set,
-                    )
-                    link_changed = wifi.changed
-                except Exception as exc:
-                    progress(f"Wi-Fi 恢复过程出错：{self._brief_error(exc)}")
+            if self._pinned_interface:
+                latest, done = self._recover_on_wifi(context, config, latest, progress)
+            else:
+                latest, done = self._recover_on_wired(context, config, latest, progress)
+            if done:
+                return latest
 
-            self._pause(context, RECOVERY_SETTLE_SECONDS)
-            if context.stop_event.is_set():
-                return latest
-            try:
-                client = self.client_factory()
-                if latest.auth_succeeded and not link_changed:
-                    # 链路未重建时重复登录没有意义，只重新验证公共互联网。
-                    verified = client.check_connection(
-                        config, include_system=self._include_system_path()
-                    )
-                    current = replace(
-                        verified,
-                        auth_status=AuthStatus.ACCEPTED,
-                        auth_client_ip=latest.auth_client_ip,
-                    )
-                else:
-                    current = client.ensure_connected(
-                        config,
-                        progress_callback=progress,
-                        include_system=self._include_system_path(),
-                    )
-            except Exception as exc:
-                current = replace(
-                    latest,
-                    message=f"恢复重试仍失败：{self._brief_error(exc)}",
-                )
-            latest = self._merge_results(latest, current)
-            if (
-                latest.connected
-                or latest.status == InternetStatus.DEGRADED
-                or latest.auth_status == AuthStatus.REJECTED
-            ):
-                return latest
             if attempt < RECOVERY_ATTEMPTS:
                 progress(f"公共互联网尚未恢复，{RECOVERY_RETRY_DELAY:g} 秒后再重试…")
                 self._pause(context, RECOVERY_RETRY_DELAY)
         return latest
+
+    def _recover_on_wired(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        latest: ConnectionResult,
+        progress,
+    ) -> tuple[ConnectionResult, bool]:
+        """有线优先的三级修复；全部失败且配置了 SSID 时切到 Wi-Fi。"""
+        wired = self._managed_wired_link()
+        if wired is not None and wired.has_campus_ipv4:
+            # ① 有 IP：直接重新认证。会话过期就是这种形态，不碰链路。
+            latest, verdict = self._authenticate_and_verify(
+                context, config, latest, progress, link_changed=False
+            )
+            if verdict != "retry":
+                return latest, True
+        elif wired is not None:
+            # ② 缺 IP：重启有线网络服务拿回 DHCP，再认证。
+            latest, changed = self._bounce_wired(
+                context, config, latest, progress, force_reset=False
+            )
+            latest, verdict = self._authenticate_and_verify(
+                context, config, latest, progress, link_changed=changed
+            )
+            if verdict != "retry":
+                return latest, True
+        else:
+            # 网线不在：配置了 SSID 就先重连 Wi-Fi；没配置则没有可管理的
+            # 链路，直接尝试一次认证（链路可能已由用户手动恢复）。
+            if config.wifi_ssid:
+                latest, verdict = self._recover_wifi_link(
+                    context, config, latest, progress
+                )
+            else:
+                latest, verdict = self._authenticate_and_verify(
+                    context, config, latest, progress, link_changed=False
+                )
+            return latest, verdict != "retry"
+
+        # ③ 有线有 IP 但认证后公网仍不通：强制重置有线服务，要求 IP 更换后再认证。
+        wired = self._managed_wired_link()
+        if wired is not None:
+            # 没有校园网 IPv4 时无法证明「旧链路离开」，只能按缺 IP 的方式重启服务。
+            latest, changed = self._bounce_wired(
+                context,
+                config,
+                latest,
+                progress,
+                force_reset=wired.has_campus_ipv4,
+            )
+            latest, verdict = self._authenticate_and_verify(
+                context, config, latest, progress, link_changed=changed
+            )
+            if verdict != "retry":
+                return latest, True
+
+        # ④ 有线彻底修不好：切 Wi-Fi。没有配置 SSID 时无从切换，只能如实离线。
+        if not config.wifi_ssid:
+            return latest, True
+        if not self._pin_to_wifi(context, progress):
+            return latest, True
+        latest, verdict = self._recover_wifi_link(context, config, latest, progress)
+        return latest, verdict != "retry"
+
+    def _recover_on_wifi(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        latest: ConnectionResult,
+        progress,
+    ) -> tuple[ConnectionResult, bool]:
+        """已在 Wi-Fi 兜底窗口内；有线地址换了就提前结束兜底回有线。"""
+        if self._expire_wifi_fallback_if_due(progress) or self._wired_link_really_changed():
+            self._release_link_pin(progress)
+            return self._recover_on_wired(context, config, latest, progress)
+        latest, verdict = self._recover_wifi_link(context, config, latest, progress)
+        return latest, verdict != "retry"
+
+    def _recover_wifi_link(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        latest: ConnectionResult,
+        progress,
+    ) -> tuple[ConnectionResult, str]:
+        from .wifi import recover_wifi
+
+        try:
+            wifi = recover_wifi(
+                config.wifi_ssid,
+                progress_callback=progress,
+                sleeper=lambda seconds: self._pause(context, seconds),
+                cancel_check=context.stop_event.is_set,
+            )
+            link_changed = wifi.changed
+        except Exception as exc:
+            progress(f"Wi-Fi 恢复过程出错：{self._brief_error(exc)}")
+            link_changed = False
+        return self._authenticate_and_verify(
+            context, config, latest, progress, link_changed=link_changed
+        )
+
+    def _bounce_wired(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        latest: ConnectionResult,
+        progress,
+        *,
+        force_reset: bool,
+    ) -> tuple[ConnectionResult, bool]:
+        if force_reset:
+            from .wired import reset_wired_interface
+
+            progress("有线网络仍未通过验证，正在重置有线网络服务以重建 DHCP/网关绑定…")
+            action = reset_wired_interface
+        else:
+            from .wired import recover_wired_link
+
+            action = recover_wired_link
+        try:
+            result = action(
+                progress_callback=progress,
+                sleeper=lambda seconds: self._pause(context, seconds),
+                cancel_check=context.stop_event.is_set,
+            )
+        except Exception as exc:
+            progress(f"有线链路恢复出错：{self._brief_error(exc)}")
+            return latest, False
+        return latest, bool(result.changed)
+
+    def _authenticate_and_verify(
+        self,
+        context: _RunContext,
+        config: AppConfig,
+        latest: ConnectionResult,
+        progress,
+        *,
+        link_changed: bool,
+    ) -> tuple[ConnectionResult, str]:
+        """认证 + 严格复测；返回 ("online" | "degraded" | "rejected" | "retry")。
+
+        链路确实重建过就直接重新认证；否则沿用「认证已接受只重验」的语义。
+        """
+        self._pause(context, RECOVERY_SETTLE_SECONDS)
+        if context.stop_event.is_set():
+            return latest, "retry"
+        try:
+            client = self._build_client()
+            if latest.auth_succeeded and not link_changed:
+                verified = client.check_connection(
+                    config, include_system=self._include_system_path()
+                )
+                current = replace(
+                    verified,
+                    auth_status=AuthStatus.ACCEPTED,
+                    auth_client_ip=latest.auth_client_ip,
+                )
+            else:
+                current = client.ensure_connected(
+                    config,
+                    progress_callback=progress,
+                    include_system=self._include_system_path(),
+                )
+        except Exception as exc:
+            return (
+                replace(latest, message=f"恢复重试仍失败：{self._brief_error(exc)}"),
+                "retry",
+            )
+        merged = self._merge_results(latest, current)
+        if merged.connected:
+            return merged, "online"
+        if merged.status == InternetStatus.DEGRADED:
+            return merged, "degraded"
+        if merged.auth_status == AuthStatus.REJECTED:
+            return merged, "rejected"
+        return merged, "retry"
+
 
     def _exception_result(
         self,
@@ -769,6 +1102,27 @@ class MonitorController:
         ):
             return result
 
+        # 你的规则：任何重连动作之前都先关 VPN。僵局重置同样是重连动作，
+        # 所以此时 VPN 还开着（例如冷却期内没被暂停）就必须先补一次暂停。
+        if not self._vpn_restore_pending and self._should_pause_vpn(config, result):
+            self._pause_vpn(
+                context,
+                lambda message: self._emit(
+                    context, MonitorEvent("reconnecting", message, "warning")
+                ),
+            )
+            if self._vpn_restore_pending and not context.stop_event.is_set():
+                # 只凭物理直连重新判断，避免 TUN 残留影响结论。
+                try:
+                    result = self._build_client().check_connection(
+                        config, include_system=False
+                    )
+                except Exception:
+                    pass
+                if result.connected:
+                    self._auth_deadlock = 0
+                    return result
+
         wired = self._managed_wired_link()
         if wired is None and not config.wifi_ssid:
             return result
@@ -817,7 +1171,7 @@ class MonitorController:
 
         # 接口重置不是结果。立即创建新客户端并重新执行完整认证/验证。
         try:
-            client = self.client_factory()
+            client = self._build_client()
             verified = client.ensure_connected(
                 config,
                 progress_callback=lambda message: self._emit(

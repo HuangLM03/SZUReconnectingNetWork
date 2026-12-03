@@ -57,6 +57,7 @@ class WiredLink:
     interface: str
     has_campus_ipv4: bool
     link_active: bool
+    campus_ip: str = ""
 
 
 def _default_runner(args: list[str]) -> subprocess.CompletedProcess:
@@ -134,7 +135,7 @@ def managed_wired_link(runner: CommandRunner = _default_runner) -> WiredLink | N
     for device in find_wired_interfaces(runner):
         campus_ip, has_ipv4, active = _interface_state(device, runner)
         if campus_ip:
-            return WiredLink(device, True, True)
+            return WiredLink(device, True, True, campus_ip)
         # 链路在但一个 IP 都没有才是 DHCP 问题；非校园 IP 说明链路本身
         # 是通的（如 iPhone USB 共享），不属于我们要修复的对象。
         if needs_dhcp is None and active and not has_ipv4:

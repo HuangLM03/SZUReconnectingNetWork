@@ -117,7 +117,7 @@ class ManagedLinkTests(unittest.TestCase):
         })
         self.assertEqual(
             managed_wired_link(runner),
-            WiredLink("en6", True, True),
+            WiredLink("en6", True, True, "172.31.72.26"),
         )
 
     def test_active_link_without_ip_needs_dhcp_when_wifi_has_no_campus_ip(self):
