@@ -77,6 +77,19 @@ class DisplayStateTests(unittest.TestCase):
             service.drain_events()
             self.assertEqual(service.display_state, "online")
 
+    def test_waiting_label_names_verified_link_not_a_previous_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = make_service(directory)
+            service.events.put(MonitorEvent("online", "ok", link="有线 en6"))
+            service.events.put(MonitorEvent("online", "ok", link="Wi-Fi en0"))
+            service.events.put(MonitorEvent("waiting", "等待"))
+            service.drain_events()
+            self.assertIn("Wi-Fi en0", service.display_label)
+            self.assertNotIn("en6", service.display_label)
+            service.events.put(MonitorEvent("offline", "无网络"))
+            service.drain_events()
+            self.assertNotIn("en0", service.display_label)
+
     def test_waiting_label_includes_observation_time_not_live_guarantee(self):
         with tempfile.TemporaryDirectory() as directory:
             service = make_service(directory)

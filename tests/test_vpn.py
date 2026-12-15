@@ -1,6 +1,6 @@
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from szu_guardian.vpn import (
     SHADOWROCKET_BUNDLE_ID,
@@ -11,17 +11,18 @@ from szu_guardian.vpn import (
 
 
 SERVICE_ID = "9D477E6C-E28C-4F53-ACDC-8F6122F4266A"
+OTHER_ID = "12345678-ABCD-ABCD-ABCD-0123456789AB"
 
 
 def completed(returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
 
-def service_list(connected=True, bundle=SHADOWROCKET_BUNDLE_ID):
-    state = "Connected" if connected else "Disconnected"
+def service_list(connected=True, bundle=SHADOWROCKET_BUNDLE_ID, *, state="", service_id=SERVICE_ID):
+    state = state or ("Connected" if connected else "Disconnected")
     return (
         "Available network connection services in the current set:\n"
-        f'* ({state}) {SERVICE_ID} VPN ({bundle}) "Shadowrocket" [VPN:{bundle}]\n'
+        f'* ({state}) {service_id} VPN ({bundle}) "Shadowrocket" [VPN:{bundle}]\n'
     )
 
 
@@ -103,8 +104,48 @@ class StopTests(unittest.TestCase):
         vpn = FakeVpn()
         with patch("szu_guardian.vpn._wait_for_connection_state", return_value=False):
             result = run(stop_shadowrocket, vpn)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.changed)
+        self.assertEqual(result.service_id, SERVICE_ID)
+
+    def test_indeterminate_initial_state_is_not_disconnected(self):
+        for state in ("Connecting", "Disconnecting", "Unknown", "Suspended"):
+            with self.subTest(state=state):
+                vpn = Mock(return_value=completed(stdout=service_list(state=state)))
+                result = run(stop_shadowrocket, vpn)
+                self.assertFalse(result.ok)
+                self.assertFalse(result.changed)
+                vpn.assert_called_once_with(["scutil", "--nc", "list"])
+
+    def test_only_positive_confirmation_of_original_profile_counts(self):
+        for last in (
+            completed(stdout=service_list(state="Connecting")),
+            completed(stdout=service_list(state="Disconnecting")),
+            completed(stdout=service_list(state="Unknown")),
+            completed(stdout=service_list(False, service_id=OTHER_ID)),
+            completed(stdout=service_list(False, bundle="com.example.other")),
+            completed(),
+            completed(1, stdout=service_list(False)),
+            subprocess.TimeoutExpired("scutil", 1),
+            OSError("list failed"),
+        ):
+            with self.subTest(last=last):
+                vpn = Mock(side_effect=[completed(stdout=service_list()), completed()] + [last] * 10)
+                result = run(stop_shadowrocket, vpn)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.changed)
+                self.assertEqual(result.service_id, SERVICE_ID)
+
+    def test_poll_allows_transition_before_confirmed_disconnect(self):
+        vpn = Mock(side_effect=[
+            completed(stdout=service_list()), completed(),
+            completed(stdout=service_list(state="Disconnecting")),
+            completed(stdout=service_list(False)),
+        ])
+        result = run(stop_shadowrocket, vpn)
         self.assertTrue(result.ok)
         self.assertTrue(result.changed)
+        self.assertEqual(vpn.call_count, 4)
 
     def test_status_query_failure_never_confirms_tunnel_exit(self):
         from szu_guardian.vpn import _wait_for_connection_state
@@ -118,6 +159,36 @@ class StopTests(unittest.TestCase):
 
 
 class StartTests(unittest.TestCase):
+    def test_restore_uses_original_profile_even_if_another_is_connected(self):
+        other = service_list(service_id=OTHER_ID)
+        vpn = Mock(side_effect=[
+            completed(stdout=other + service_list(False)), completed(),
+            completed(stdout=other + service_list(False)),
+            completed(stdout=other + service_list()),
+        ])
+        result = start_shadowrocket(
+            service_id=SERVICE_ID, runner=vpn, platform="darwin", sleeper=lambda _: None
+        )
+        self.assertTrue(result.ok)
+        self.assertEqual(result.service_id, SERVICE_ID)
+        self.assertEqual(vpn.call_args_list[1], call(["scutil", "--nc", "start", SERVICE_ID]))
+        self.assertEqual(vpn.call_count, 4)
+
+    def test_missing_original_profile_never_starts_another(self):
+        output = service_list(False, service_id=OTHER_ID) + service_list(False, bundle="other")
+        vpn = Mock(return_value=completed(stdout=output))
+        result = start_shadowrocket(service_id=SERVICE_ID, runner=vpn, platform="darwin")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.service_id, SERVICE_ID)
+        vpn.assert_called_once_with(["scutil", "--nc", "list"])
+
+    def test_start_poll_error_is_not_success(self):
+        vpn = Mock(side_effect=[completed(stdout=service_list(False)), completed(), OSError()])
+        result = run(start_shadowrocket, vpn)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.changed)
+        self.assertEqual(result.service_id, SERVICE_ID)
+
     def test_start_confirms_tunnel_is_connected(self):
         vpn = FakeVpn(connected=False)
         result = run(start_shadowrocket, vpn)
@@ -178,6 +249,18 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(result.ok)
             self.assertFalse(result.changed)
         self.assertEqual(missing.actions(), [])
+
+    def test_action_runner_errors_do_not_create_restore_debt(self):
+        for action in (stop_shadowrocket, start_shadowrocket):
+            with self.subTest(action=action):
+                vpn = Mock(side_effect=[
+                    completed(stdout=service_list(action is stop_shadowrocket)),
+                    subprocess.TimeoutExpired("scutil", 1),
+                ])
+                result = run(action, vpn)
+                self.assertFalse(result.ok)
+                self.assertFalse(result.changed)
+                self.assertEqual(result.service_id, SERVICE_ID)
 
     def test_command_errors_are_returned_not_raised(self):
         def explode(_args):

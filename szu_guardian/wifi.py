@@ -1,8 +1,4 @@
-"""Wi-Fi 链路恢复（Windows + macOS）。
-
-本模块只回答“接口是否有 IPv4、链路是否实际重建”，不提供互联网在线
-证据。任何 ready=True 都必须再由 NetworkClient 的公网探针重新验证。
-"""
+"""恢复指定 Wi-Fi 接口；只报告链路证据，不把 IPv4 当成互联网在线。"""
 
 from __future__ import annotations
 
@@ -12,15 +8,18 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from .direct_network import _parse_ifconfig, discover_adapter_configs
-from .safety import refuse_in_tests
-
-
-CommandRunner = Callable[[list[str]], subprocess.CompletedProcess]
-CancelCheck = Callable[[], bool]
-
-# 只读查询（ifconfig、-getairportnetwork 等）在测试里无害；只有这些会改变链路状态。
-_MUTATING_ARGUMENTS = ("-setairportpower", "-setairportnetwork", "connect")
+from .direct_network import is_campus_ipv4
+from .links import (
+    CancelCheck,
+    CommandRunner,
+    Link,
+    _default_runner,
+    discover_links,
+    read_link,
+    restore_with_retry,
+    target_link,
+    wait_for_ip,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,144 +30,259 @@ class WifiResult:
     message: str = ""
 
 
-def _default_runner(args: list[str]) -> subprocess.CompletedProcess:
-    if any(argument in args for argument in _MUTATING_ARGUMENTS):
-        refuse_in_tests(" ".join(args))
-    return subprocess.run(args, capture_output=True, text=True, timeout=15)
-
-
 def find_wifi_interface(runner: CommandRunner = _default_runner) -> str | None:
-    if sys.platform == "win32":
-        for config in discover_adapter_configs():
-            if config.is_wlan:
-                return config.interface
-        return None
-    result = runner(["networksetup", "-listallhardwareports"])
-    if result.returncode != 0:
-        return None
-    device = ""
-    current_is_wifi = False
-    for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("Hardware Port:"):
-            current_is_wifi = stripped.endswith("Wi-Fi")
-        elif stripped.startswith("Device:") and current_is_wifi:
-            device = stripped.split(":", 1)[1].strip()
-            break
-    return device or None
+    link = discover_links(runner).wifi
+    return link.interface if link else None
 
 
 def current_ssid(interface: str, runner: CommandRunner = _default_runner) -> str | None:
-    """尽力读取 SSID；读不到时不能把已有 IP 说成已加入目标网络。"""
-    if sys.platform == "win32":
-        result = runner(["netsh", "wlan", "show", "interfaces"])
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if " SSID" in line and ":" in line and "BSSID" not in line:
-                ssid = line.split(":", 1)[1].strip()
-                if ssid:
-                    return ssid
+    """只在恢复时查询。系统可能隐藏 SSID，不能把不可读当成已断开。"""
+    try:
+        if sys.platform == "win32":
+            result = runner(["netsh", "wlan", "show", "interfaces"])
+            if result.returncode:
+                return None
+            name = ""
+            for line in result.stdout.splitlines():
+                key, _, value = line.replace("：", ":", 1).partition(":")
+                if key.strip().casefold() in ("name", "名称", "名稱"):
+                    name = value.strip()
+                elif name == interface and key.strip() == "SSID":
+                    return value.strip() or None
+        elif sys.platform == "darwin":
+            result = runner(["networksetup", "-getairportnetwork", interface])
+            if result.returncode:
+                return None
+            for line in result.stdout.splitlines():
+                for prefix in ("Current Wi-Fi Network:", "当前 Wi-Fi 网络：", "当前 Wi-Fi 网络:"):
+                    if line.strip().startswith(prefix):
+                        ssid = line.strip()[len(prefix):].strip()
+                        return None if ssid.casefold() in ("", "<redacted>", "<unknown>") else ssid
+    except (OSError, subprocess.SubprocessError):
         return None
-    result = runner(["networksetup", "-getairportnetwork", interface])
-    if result.returncode != 0:
-        return None
-    output = result.stdout
-    for marker in ("Current Wi-Fi Network:", "当前 Wi-Fi 网络："):
-        if marker in output:
-            ssid = output.split(marker, 1)[1].strip().strip("\n")
-            return ssid or None
     return None
 
 
-def interface_has_ipv4(
-    interface: str,
-    runner: CommandRunner = _default_runner,
-) -> bool:
-    if sys.platform == "win32":
-        return any(
-            config.interface == interface for config in discover_adapter_configs()
-        )
-    result = runner(["ifconfig", interface])
-    if result.returncode != 0:
-        return False
-    return any(name == interface for name, _ in _parse_ifconfig(result.stdout))
+def interface_has_ipv4(interface: str, runner: CommandRunner = _default_runner) -> bool:
+    return bool(read_link(interface, runner).ip)
 
 
 def wifi_power_is_on(interface: str, runner: CommandRunner = _default_runner) -> bool:
     if sys.platform == "win32":
-        return True
+        return True  # 不在 Windows 上开关无线电源。
+    if sys.platform != "darwin":
+        raise OSError("不支持读取 Wi-Fi 电源状态")
     result = runner(["networksetup", "-getairportpower", interface])
-    if result.returncode != 0:
-        return True
-    return "off" not in result.stdout.split(":")[-1].strip().lower()
-
-
-def _join_win(interface: str, ssid: str, runner: CommandRunner = _default_runner) -> bool:
-    result = runner(
-        [
-            "netsh",
-            "wlan",
-            "connect",
-            f'name="{ssid}"',
-            f'interface="{interface}"',
-        ]
-    )
-    return result.returncode == 0
+    state = (result.stdout or "").rsplit(":", 1)[-1].strip().casefold()
+    if result.returncode or state not in ("on", "off"):
+        raise OSError("无法确认 Wi-Fi 电源状态")
+    return state == "on"
 
 
 def join_network(interface: str, ssid: str, runner: CommandRunner = _default_runner) -> bool:
     if sys.platform == "win32":
-        return _join_win(interface, ssid, runner)
-    result = runner(["networksetup", "-setairportnetwork", interface, ssid])
-    return result.returncode == 0
+        args = ["netsh", "wlan", "connect", f"name={ssid}", f"interface={interface}"]
+    elif sys.platform == "darwin":
+        args = ["networksetup", "-setairportnetwork", interface, ssid]
+    else:
+        return False
+    return runner(args).returncode == 0
 
 
-def set_wifi_power(
+def set_wifi_power(interface: str, on: bool, runner: CommandRunner = _default_runner) -> bool:
+    if sys.platform != "darwin":
+        return False
+    args = ["networksetup", "-setairportpower", interface, "on" if on else "off"]
+    return runner(args).returncode == 0
+
+
+def _cycle(
     interface: str,
-    on: bool,
-    runner: CommandRunner = _default_runner,
-) -> bool:
-    if sys.platform == "win32":
-        return True
-    result = runner(["networksetup", "-setairportpower", interface, "on" if on else "off"])
-    return result.returncode == 0
+    ssid: str,
+    *,
+    reset: bool,
+    runner: CommandRunner,
+    sleeper: Callable[[float], None],
+    cancel_check: CancelCheck | None,
+) -> str:
+    """重置或首次加入失败后的电源重启。返回空串表示可以继续验证。"""
+    windows = sys.platform == "win32"
 
-
-def _wait_for_ipv4(
-    interface: str,
-    timeout: float = 20.0,
-    poll_interval: float = 2.0,
-    sleeper: Callable[[float], None] = time.sleep,
-    runner: CommandRunner = _default_runner,
-    cancel_check: CancelCheck | None = None,
-) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if cancel_check and cancel_check():
+    def restore() -> bool:
+        if not windows:
+            return set_wifi_power(interface, True, runner)
+        # 断开命令也可能已经执行才超时。恢复时仍不得抢走期间手动连接的网络。
+        connected = current_ssid(interface, runner)
+        if connected and connected != ssid:
             return False
-        if interface_has_ipv4(interface, runner):
-            return True
-        sleeper(poll_interval)
-    return False
+        return interface_has_ipv4(interface, runner) or join_network(interface, ssid, runner)
+
+    disappeared = False
+    try:
+        if windows:
+            args = ["netsh", "wlan", "disconnect", f"interface={interface}"]
+            disabled = runner(args).returncode == 0
+        else:
+            disabled = set_wifi_power(interface, False, runner)
+        if disabled and not (cancel_check and cancel_check()):
+            if reset:
+                disappeared = wait_for_ip(
+                    interface, present=False, timeout=8, runner=runner,
+                    sleeper=sleeper, cancel_check=cancel_check,
+                ) is not None
+            else:
+                sleeper(2)
+    finally:
+        restored = restore_with_retry(restore)
+    if not restored:
+        return "未能恢复 Wi-Fi，请手动检查电源或连接状态"
+    if not disabled:
+        return "Wi-Fi 关闭命令失败，无法确认重置"
+    if reset and not disappeared:
+        return "未观察到旧 IPv4 离开，无法确认链路重建"
+    return ""
 
 
-def _wait_for_ipv4_absence(
-    interface: str,
-    timeout: float = 8.0,
-    poll_interval: float = 1.0,
-    sleeper: Callable[[float], None] = time.sleep,
-    runner: CommandRunner = _default_runner,
-    cancel_check: CancelCheck | None = None,
-) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if cancel_check and cancel_check():
-            return False
-        if not interface_has_ipv4(interface, runner):
-            return True
-        sleeper(poll_interval)
-    return False
+def _recover(
+    ssid: str,
+    interface: str | None,
+    reset: bool,
+    progress_callback: Callable[[str], None] | None,
+    runner: CommandRunner,
+    sleeper: Callable[[float], None],
+    cancel_check: CancelCheck | None,
+) -> WifiResult:
+    device = interface or ""
+    acted = False
+
+    def cancelled() -> bool:
+        return bool(cancel_check and cancel_check())
+
+    def finish(message: str, *, ready: bool = False) -> WifiResult:
+        if progress_callback:
+            progress_callback(message)
+        return WifiResult(ready, ready and acted, device, message)
+
+    def inspect(link: Link) -> WifiResult | None:
+        """已连接其他网络（包括仍在等 DHCP）或已有地址时，不再发加入命令。"""
+        connected = current_ssid(device, runner)
+        if connected and connected != ssid:
+            return finish("Wi-Fi 正在使用其他网络，保留当前连接")
+        if not link.ip:
+            return None
+        if not is_campus_ipv4(link.ip):
+            return finish("Wi-Fi 接口已有非校园 IPv4，保留当前网络")
+        return finish("Wi-Fi 接口已有校园网 IPv4；这不代表互联网已恢复", ready=True)
+
+    def refresh() -> Link:
+        current = target_link(device, wifi=True, runner=runner)
+        if not current:
+            raise OSError("目标 Wi-Fi 设备不再可用")
+        return current
+
+    def wait(seconds: int) -> Link | None:
+        return wait_for_ip(device, present=True, timeout=seconds, runner=runner,
+                           sleeper=sleeper, cancel_check=cancel_check)
+
+    def cycle(*, require_loss: bool) -> str:
+        return _cycle(device, ssid, reset=require_loss, runner=runner,
+                      sleeper=sleeper, cancel_check=cancel_check)
+
+    if not ssid:
+        return finish("未配置受管 Wi-Fi SSID")
+    if cancelled():
+        return finish("已取消 Wi-Fi 恢复")
+    try:
+        link = target_link(interface, wifi=True, runner=runner)
+        if not link:
+            return finish("未找到指定的 Wi-Fi 网卡")
+        device = link.interface
+        if reset:
+            if not is_campus_ipv4(link.ip):
+                return finish("目标 Wi-Fi 没有可重置的校园网 IPv4")
+            if progress_callback:
+                progress_callback(f"正在检查 Wi-Fi 接口 {device}，准备重置…")
+            if not wifi_power_is_on(device, runner) or refresh() != link:
+                return finish("Wi-Fi 已关闭或链路发生变化，取消重置")
+            connected = current_ssid(device, runner)
+            if connected and connected != ssid:
+                return finish("Wi-Fi 正在使用其他网络，取消重置")
+            if cancelled():
+                return finish("已取消 Wi-Fi 恢复")
+            error = cycle(require_loss=True)
+            if error:
+                return finish(error)
+            acted = True
+        else:
+            result = inspect(link)
+            if result:
+                return result
+            if not wifi_power_is_on(device, runner):
+                if cancelled():
+                    return finish("已取消 Wi-Fi 恢复")
+                if not restore_with_retry(lambda: set_wifi_power(device, True, runner)):
+                    return finish("无法开启 Wi-Fi 电源")
+                acted = True
+
+        # Windows 重置已经在 finally 中重连。macOS 先给系统自动关联的机会，
+        # 再检查是否已连入用户的其他网络，避免开机/重启后无条件切换 SSID。
+        if sys.platform == "win32" and reset:
+            attempts = 0
+        else:
+            attempts = 1 if reset else 2
+            if acted and not cancelled():
+                sleeper(2)
+        for attempt in range(attempts):
+            if cancelled():
+                return finish("已取消 Wi-Fi 恢复")
+            if progress_callback:
+                progress_callback(f"正在检查 Wi-Fi 接口 {device}，准备加入 {ssid}…")
+            if not wifi_power_is_on(device, runner):
+                return finish("Wi-Fi 已关闭，取消加入网络")
+            current = refresh()
+            result = inspect(current)
+            if result:
+                return result
+            if current.active:
+                # macOS 隐私限制下可能读不到 SSID。先给 DHCP 一小段时间，
+                # 若仍无地址且没有发现其他 SSID，才明确加入配置的网络。
+                wait(3)
+                if cancelled():
+                    return finish("已取消 Wi-Fi 恢复")
+                result = inspect(refresh())
+                if result:
+                    return result
+            if cancelled():
+                return finish("已取消 Wi-Fi 恢复")
+            if join_network(device, ssid, runner):
+                acted = True
+                break
+            if attempt + 1 == attempts:
+                return finish("无法加入配置的 Wi-Fi，请检查系统是否已保存该网络")
+            if sys.platform == "darwin":
+                # 失败返回不代表没有关联；重启前必须重新确认 IP、SSID 和电源。
+                if not wifi_power_is_on(device, runner):
+                    return finish("Wi-Fi 已关闭，取消重启")
+                result = inspect(refresh())
+                if result:
+                    return result
+                if cancelled():
+                    return finish("已取消 Wi-Fi 恢复")
+                error = cycle(require_loss=False)
+                if error:
+                    return finish(error)
+                acted = True
+            if not cancelled():
+                sleeper(2)
+
+        renewed = wait(20)
+        if cancelled():
+            return finish("已取消 Wi-Fi 恢复")
+        if renewed:
+            return inspect(renewed)
+        return finish("Wi-Fi 未在限定时间内获得 IPv4")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return finish(f"无法确认 Wi-Fi 接口或电源状态，请检查连接（{type(exc).__name__}）")
 
 
 def recover_wifi(
@@ -179,109 +293,7 @@ def recover_wifi(
     sleeper: Callable[[float], None] = time.sleep,
     cancel_check: CancelCheck | None = None,
 ) -> WifiResult:
-    """仅在接口没有 IPv4 时重连；已有 IP 时不抢用户当前网络。"""
-    if not ssid:
-        return WifiResult(False, False, message="未配置受管 Wi-Fi SSID")
-    wifi_interface = interface or find_wifi_interface(runner)
-    if not wifi_interface:
-        message = "未找到 Wi-Fi 网卡，无法自动重连 Wi-Fi"
-        if progress_callback:
-            progress_callback(message)
-        return WifiResult(False, False, message=message)
-
-    def report(message: str) -> None:
-        if progress_callback:
-            progress_callback(message)
-
-    if interface_has_ipv4(wifi_interface, runner):
-        return WifiResult(
-            True,
-            False,
-            wifi_interface,
-            "Wi-Fi 接口已有 IPv4，无需重建链路",
-        )
-
-    if sys.platform == "win32":
-        ready = _recover_win(
-            wifi_interface,
-            ssid,
-            report,
-            runner,
-            sleeper,
-            cancel_check,
-        )
-    else:
-        ready = _recover_mac(
-            wifi_interface,
-            ssid,
-            report,
-            runner,
-            sleeper,
-            cancel_check,
-        )
-    return WifiResult(
-        ready,
-        ready,
-        wifi_interface,
-        "Wi-Fi 链路已重新获得 IPv4" if ready else "Wi-Fi 链路未能恢复",
-    )
-
-
-def _recover_mac(interface, ssid, report, runner, sleeper, cancel_check) -> bool:
-    report(f"Wi-Fi 接口没有 IPv4，正在重新加入 {ssid}…")
-    if not wifi_power_is_on(interface, runner):
-        report("Wi-Fi 处于关闭状态，正在开启…")
-        if not set_wifi_power(interface, True, runner):
-            report("无法开启 Wi-Fi 电源")
-            return False
-        sleeper(3)
-
-    if not join_network(interface, ssid, runner):
-        report("直接加入失败，正在重启 Wi-Fi 后重试…")
-        if not set_wifi_power(interface, False, runner):
-            report("无法关闭 Wi-Fi 电源，停止接口重置")
-            return False
-        sleeper(2)
-        power_restored = set_wifi_power(interface, True, runner)
-        if not power_restored:
-            report("Wi-Fi 电源未能重新开启，请手动检查")
-            return False
-        sleeper(5)
-        if not join_network(interface, ssid, runner):
-            report(f"无法加入 {ssid}；请先手动连接一次让系统记住该网络")
-            return False
-
-    if _wait_for_ipv4(
-        interface,
-        sleeper=sleeper,
-        runner=runner,
-        cancel_check=cancel_check,
-    ):
-        report("Wi-Fi 接口已获得 IPv4；这不代表互联网已恢复，正在重新验证…")
-        return True
-    report("Wi-Fi 已发起连接但迟迟未获得 IP 地址")
-    return False
-
-
-def _recover_win(interface, ssid, report, runner, sleeper, cancel_check) -> bool:
-    report(f"WLAN 接口没有 IPv4，正在通过 netsh 重新连接 {ssid}…")
-    for attempt in (1, 2):
-        if _join_win(interface, ssid, runner):
-            if _wait_for_ipv4(
-                interface,
-                sleeper=sleeper,
-                runner=runner,
-                cancel_check=cancel_check,
-            ):
-                report("WLAN 接口已获得 IPv4；这不代表互联网已恢复，正在重新验证…")
-                return True
-            report("WLAN 已发出连接请求但迟迟未获得 IP 地址")
-            return False
-        if attempt == 1:
-            report("连接失败，稍后重试…")
-            sleeper(5)
-    report(f"无法连接 {ssid}；请先手动连接一次以保存系统配置文件")
-    return False
+    return _recover(ssid, interface, False, progress_callback, runner, sleeper, cancel_check)
 
 
 def reset_wifi_interface(
@@ -292,70 +304,4 @@ def reset_wifi_interface(
     sleeper: Callable[[float], None] = time.sleep,
     cancel_check: CancelCheck | None = None,
 ) -> WifiResult:
-    """强制重建链路，必须观察到旧 IP 离开并重新获得后才算 changed。"""
-    def report(message: str) -> None:
-        if progress_callback:
-            progress_callback(message)
-
-    wifi_interface = interface or find_wifi_interface(runner)
-    if not wifi_interface:
-        message = "未找到 Wi-Fi 网卡，无法自动重置网络接口"
-        report(message)
-        return WifiResult(False, False, message=message)
-
-    report(f"正在重置 Wi-Fi 接口 {wifi_interface}；重置本身不代表互联网恢复…")
-    if sys.platform == "win32":
-        disconnected = runner(
-            ["netsh", "wlan", "disconnect", f'interface="{wifi_interface}"']
-        ).returncode == 0
-        if not disconnected:
-            report("netsh 未能断开 WLAN，取消本次接口重置")
-            return WifiResult(False, False, wifi_interface, "断开命令失败")
-        disappeared = _wait_for_ipv4_absence(
-            wifi_interface,
-            sleeper=sleeper,
-            runner=runner,
-            cancel_check=cancel_check,
-        )
-        if not disappeared:
-            report("旧 IPv4 未离开，不能声称接口已重置")
-            return WifiResult(False, False, wifi_interface, "旧链路未离开")
-        if ssid and not _join_win(wifi_interface, ssid, runner):
-            report("WLAN 重新加入命令失败")
-            return WifiResult(False, False, wifi_interface, "重新加入失败")
-    else:
-        if not set_wifi_power(wifi_interface, False, runner):
-            report("Wi-Fi 关闭命令失败，未对接口进行重置")
-            return WifiResult(False, False, wifi_interface, "关闭命令失败")
-        disappeared = _wait_for_ipv4_absence(
-            wifi_interface,
-            sleeper=sleeper,
-            runner=runner,
-            cancel_check=cancel_check,
-        )
-        # 无论等待结果如何都尝试恢复电源，避免把用户 Wi-Fi 留在关闭状态。
-        power_restored = set_wifi_power(wifi_interface, True, runner)
-        if not power_restored:
-            report("Wi-Fi 电源未能重新开启，请手动检查")
-            return WifiResult(False, False, wifi_interface, "电源未恢复")
-        if not disappeared:
-            report("旧 IPv4 未离开，不能声称接口已重置")
-            return WifiResult(False, False, wifi_interface, "旧链路未离开")
-        sleeper(3)
-        if ssid and not interface_has_ipv4(wifi_interface, runner):
-            if not join_network(wifi_interface, ssid, runner):
-                report("Wi-Fi 重新加入命令失败")
-                return WifiResult(False, False, wifi_interface, "重新加入失败")
-
-    ready = _wait_for_ipv4(
-        wifi_interface,
-        timeout=30.0,
-        sleeper=sleeper,
-        runner=runner,
-        cancel_check=cancel_check,
-    )
-    if ready:
-        report("Wi-Fi 接口已重新获得 IPv4，立即重新验证公共互联网…")
-        return WifiResult(True, True, wifi_interface, "链路已重建")
-    report("Wi-Fi 接口已重置但未在 30 秒内重新获得 IP 地址")
-    return WifiResult(False, False, wifi_interface, "重置后未获得 IPv4")
+    return _recover(ssid, interface, True, progress_callback, runner, sleeper, cancel_check)

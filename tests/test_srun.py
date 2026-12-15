@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import Mock
 
+import requests
+
 from szu_guardian.srun import (
     SrunClient,
     _is_permanent_auth_rejection,
@@ -128,10 +130,46 @@ class SrunClientTests(unittest.TestCase):
         self.assertFalse(_is_permanent_auth_rejection("服务器繁忙，请稍后重试"))
         self.assertFalse(_is_permanent_auth_rejection("failure"))
 
+    def test_generic_authentication_failure_is_not_an_account_rejection(self):
+        for message in (
+            "Authentication failed, but no error message is returned.",
+            "Authentication fail", "AUTHENTICATION FAILED", "failed", "认证失败",
+            "Authentication denied", "密码服务暂不可用", "套餐查询失败",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(_is_permanent_auth_rejection(message))
+
     def test_explicit_account_or_password_rejection_is_permanent(self):
-        self.assertTrue(_is_permanent_auth_rejection("Authentication fail"))
-        self.assertTrue(_is_permanent_auth_rejection("密码错误"))
-        self.assertTrue(_is_permanent_auth_rejection("账号已锁定"))
+        for message in (
+            "Authentication failed: wrong password", "Account is locked", "account_disabled",
+            "invalid password", "user not found", "用户名或密码错误", "账号已锁定", "欠费",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(_is_permanent_auth_rejection(message))
+
+    def test_rejection_is_identified_without_echoing_server_details(self):
+        session = Mock(headers={})
+        session.get.side_effect = [
+            response("ac_id=1"),
+            response('_({"challenge":"abc","client_ip":"172.30.1.2","error":"ok"})'),
+            response('_({"error":"account_locked","error_msg":"Authentication failed: secret-value"})'),
+        ]
+        result = SrunClient("user", "secret-value", session=session).login()
+        self.assertFalse(result.success)
+        self.assertTrue(result.rejected)
+        self.assertNotIn("secret-value", result.message)
+
+    def test_request_error_does_not_expose_query_or_credentials(self):
+        session = Mock(headers={})
+        session.get.side_effect = [
+            response("ac_id=1"),
+            response('_({"challenge":"abc","client_ip":"172.30.1.2","error":"ok"})'),
+            requests.HTTPError("?password=secret-value&info=private-token"),
+        ]
+        with self.assertRaises(ConnectionError) as error:
+            SrunClient("user", "secret-value", session=session).login()
+        self.assertNotIn("secret-value", str(error.exception))
+        self.assertNotIn("private-token", str(error.exception))
 
     def test_bas_timeout_login_result_does_not_request_long_backoff(self):
         session = Mock()

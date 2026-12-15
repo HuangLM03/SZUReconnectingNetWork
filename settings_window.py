@@ -234,7 +234,7 @@ class SettingsWindow:
             state="readonly",
         ).grid(row=3, column=1, columnspan=2, sticky="ew", pady=5)
 
-        self._form_label(form_card, "检测间隔", 4)
+        self._form_label(form_card, "间隔上限", 4)
         interval_row = ttk.Frame(form_card, style="Card.TFrame")
         interval_row.grid(row=4, column=1, columnspan=2, sticky="ew", pady=5)
         ttk.Spinbox(
@@ -244,7 +244,7 @@ class SettingsWindow:
             textvariable=self.interval_var,
             width=10,
         ).pack(side="left")
-        ttk.Label(interval_row, text="分钟", style="Muted.Card.TLabel").pack(
+        ttk.Label(interval_row, text="分钟（有线至多 90 秒，Wi-Fi 至多 30 秒）", style="Muted.Card.TLabel").pack(
             side="left", padx=(8, 0)
         )
 
@@ -254,7 +254,7 @@ class SettingsWindow:
         ttk.Entry(wifi_cell, textvariable=self.wifi_ssid_var).pack(fill="x")
         ttk.Label(
             wifi_cell,
-            text="断网时自动重新加入的 SSID（如 SZU_WLAN），留空则不管理 Wi-Fi",
+            text="有线不可用时自动加入的 SSID（如 SZU_WLAN）；留空不自动加入",
             style="Muted.Card.TLabel",
         ).pack(anchor="w")
 

@@ -11,12 +11,8 @@ from pathlib import Path
 from typing import Callable
 
 from .local_log import LocalLog
-from .monitor import (
-    LINK_STATE_FILENAME,
-    RESTORE_STATE_FILENAME,
-    MonitorController,
-    MonitorEvent,
-)
+from .monitor import MonitorController, MonitorEvent
+from .recovery import ORDER_STATE_FILENAME, RESTORE_STATE_FILENAME
 from .startup import is_autostart_enabled, set_autostart
 from .storage import ConfigStore
 
@@ -32,7 +28,7 @@ class GuardianService:
             self.events.put,
             config_provider=store.load,
             restore_state_path=store.path.parent / RESTORE_STATE_FILENAME,
-            link_state_path=store.path.parent / LINK_STATE_FILENAME,
+            order_state_path=store.path.parent / ORDER_STATE_FILENAME,
         )
         self.local_log = LocalLog()
         self._settings_process: subprocess.Popen | None = None
@@ -71,6 +67,8 @@ class GuardianService:
         text = labels.get(self.display_state, "运行中")
         health = self._last_health_event
         if health and self.display_state in ("online", "offline", "degraded"):
+            if health.link:
+                text += f" · {health.link}"
             text += dt.datetime.fromtimestamp(health.observed_at).strftime(" · %H:%M:%S")
         if health and health.latency_ms is not None:
             text += f" · {health.latency_ms} ms"
@@ -168,7 +166,7 @@ class GuardianService:
             return
         self.monitor.start()
         self.local_log.write(
-            f"开始监控，间隔 {config.interval_minutes} 分钟"
+            f"开始监控，配置间隔上限 {config.interval_minutes} 分钟，按实际链路安排复查"
             + ("（开机自启）" if self.launched_by_autostart else "")
         )
 

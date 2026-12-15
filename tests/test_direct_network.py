@@ -5,6 +5,8 @@ from unittest.mock import Mock, patch
 
 from szu_guardian.direct_network import (
     DIRECT_DNS_SERVERS,
+    DNS_LOOKUP_TIMEOUT,
+    DNS_SERVER_TIMEOUT,
     IP_BOUND_IF,
     IP_UNICAST_IF,
     AdapterDnsConfig,
@@ -130,6 +132,12 @@ class AdapterTests(unittest.TestCase):
 
 
 class RouteTests(unittest.TestCase):
+    def setUp(self):
+        # 即使回归到二次排序，测试也不能真的运行 networksetup（包括无候选的分支）。
+        wifi = patch("szu_guardian.direct_network.macos_wifi_device", return_value="en0")
+        self.wifi = wifi.start()
+        self.addCleanup(wifi.stop)
+
     @patch("szu_guardian.direct_network.query_a_record", return_value=["172.31.63.36"])
     @patch("szu_guardian.direct_network.discover_adapter_configs")
     @patch("szu_guardian.direct_network._pin_value", return_value=(0, 25, 1))
@@ -149,6 +157,91 @@ class RouteTests(unittest.TestCase):
     def test_discovery_never_falls_back_to_unpinned_source_only(self, _adapters):
         with self.assertRaises(DirectNetworkError):
             DirectRoute.discover()
+
+    @patch("szu_guardian.direct_network.discover_adapter_configs")
+    @patch("szu_guardian.direct_network._pin_value", return_value=(0, 25, 6))
+    @patch("szu_guardian.direct_network.query_a_record", side_effect=TimeoutError())
+    def test_exact_route_skips_preflight_and_never_drifts_on_dns_failure(self, query, pin, adapters):
+        selected = AdapterDnsConfig("en6", "172.31.72.26", ("172.31.1.1",), if_index=6)
+        other = AdapterDnsConfig("en0", selected.source_ip, ("172.28.1.1",), if_index=4)
+        changed = AdapterDnsConfig("en6", "172.31.72.27", (), if_index=6)
+        adapters.return_value = [other, changed, selected]
+        route = DirectRoute.discover(interface="en6", source_ip=selected.source_ip)
+        self.assertEqual((route.interface, route.source_ip, route.if_index), ("en6", selected.source_ip, 6))
+        pin.assert_called_once_with("en6", 6)
+        query.assert_not_called()
+        self.wifi.assert_not_called()
+        with self.assertRaises(DirectNetworkError):
+            route.resolve("test.example")
+        self.assertGreater(query.call_count, 0)
+        for request in query.call_args_list:
+            self.assertEqual(request.args[2], selected.source_ip)
+            self.assertEqual(request.kwargs["interface"], "en6")
+            self.assertEqual(request.kwargs["if_index"], 6)
+            self.assertNotEqual(request.args[1], "172.28.1.1")
+
+        # 下一轮原 IP 改挂到其他接口，原接口也仍有别的 IP；不能只匹配其中一项。
+        adapters.return_value = [changed, other]
+        query.reset_mock()
+        pin.reset_mock()
+        with self.assertRaises(DirectNetworkError):
+            DirectRoute.discover(interface="en6", source_ip=selected.source_ip)
+        query.assert_not_called()
+        pin.assert_not_called()
+
+    @patch("szu_guardian.direct_network.discover_adapter_configs")
+    @patch("szu_guardian.direct_network._pin_value", return_value=None)
+    @patch("szu_guardian.direct_network.query_a_record")
+    def test_exact_selection_still_requires_pin(self, query, pin, adapters):
+        adapters.return_value = [AdapterDnsConfig("en6", "172.31.72.26", ())]
+        with self.assertRaises(DirectNetworkError):
+            DirectRoute.discover("en6", "172.31.72.26")
+        pin.assert_called_once()
+        query.assert_not_called()
+
+    @patch("szu_guardian.direct_network.discover_adapter_configs")
+    @patch("szu_guardian.direct_network._pin_value", return_value=(0, 25, 6))
+    @patch("szu_guardian.direct_network.query_a_record")
+    def test_auto_can_select_live_adapter_but_single_constraints_do_not_drift(self, query, _pin, adapters):
+        wired = AdapterDnsConfig("en6", "172.31.72.26", ())
+        wireless = AdapterDnsConfig("en0", "172.28.1.2", ())
+        adapters.return_value = [wired, wireless]
+
+        def dns(_host, _server, source_ip, **kwargs):
+            if source_ip == wired.source_ip:
+                raise TimeoutError()
+            return ["172.31.63.36"]
+
+        query.side_effect = dns
+        route = DirectRoute.discover()
+        self.assertEqual(route.source_ip, wireless.source_ip)
+        for selector in ({"interface": wired.interface}, {"source_ip": wired.source_ip}):
+            query.reset_mock()
+            with self.assertRaises(DirectNetworkError):
+                DirectRoute.discover(**selector)
+            self.assertTrue(query.called)
+            self.assertEqual({item.args[2] for item in query.call_args_list}, {wired.source_ip})
+
+    @patch("szu_guardian.direct_network.time.monotonic")
+    @patch("szu_guardian.direct_network.query_a_record")
+    def test_dead_cable_dns_budget_is_shared_by_all_servers(self, query, clock):
+        now = 0.0
+        clock.side_effect = lambda: now
+
+        def timeout(*args, **kwargs):
+            nonlocal now
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertLessEqual(kwargs["timeout"], DNS_SERVER_TIMEOUT)
+            now += kwargs["timeout"]
+            raise TimeoutError()
+
+        query.side_effect = timeout
+        route = DirectRoute("172.31.72.26", tuple(f"10.0.0.{i}" for i in range(1, 50)), "en6")
+        with self.assertRaises(DirectNetworkError):
+            route.resolve("test.example")
+        self.assertLessEqual(now, DNS_LOOKUP_TIMEOUT)
+        self.assertLessEqual(DNS_LOOKUP_TIMEOUT, 2.0)
+        self.assertLess(query.call_count, len(route.dns_servers))
 
     def test_no_rewrite_url_api_remains(self):
         self.assertFalse(hasattr(DirectRoute("172.30.8.9"), "rewrite_url"))
@@ -191,6 +284,24 @@ class RouteTests(unittest.TestCase):
         with self.assertRaises(NewConnectionError):
             connection._new_conn()
         connect.assert_not_called()
+
+    def test_tcp_addresses_share_one_connect_timeout(self):
+        from urllib3.exceptions import NewConnectionError
+
+        route = Mock()
+        route.resolve.return_value = ["8.8.8.8", "1.1.1.1", "8.8.4.4"]
+        pool = DirectHTTPSConnectionPool("www.baidu.com", 443)
+        pool.direct_route = route
+        pool.allow_private = False
+        conn = pool._new_conn()
+        conn.timeout = 3
+        with (
+            patch("szu_guardian.direct_network.time.monotonic", side_effect=[10, 10, 12, 13]),
+            patch("szu_guardian.direct_network.create_connection", side_effect=TimeoutError()) as dial,
+            self.assertRaises(NewConnectionError),
+        ):
+            conn._new_conn()
+        self.assertEqual([item.kwargs["timeout"] for item in dial.call_args_list], [3, 1])
 
     def test_first_https_validation_also_has_direct_route(self):
         route = Mock()

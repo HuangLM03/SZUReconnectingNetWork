@@ -24,7 +24,7 @@ from .connectivity import (
 )
 from .direct_network import DirectNetworkError, DirectRoute
 from .models import AppConfig, ZONE_AUTO, ZONE_DORMITORY, ZONE_OFFICE
-from .srun import SrunClient, _is_permanent_auth_rejection
+from .srun import LoginCancelled, SrunClient, _is_permanent_auth_rejection, check_login_cancelled
 
 
 DORMITORY_LOGIN_URL = "http://172.30.255.42:801/eportal/portal/login/"
@@ -52,6 +52,10 @@ class PortalUnavailable(PortalError):
 
 class AuthenticationRejected(PortalError):
     """门户明确拒绝认证，不应通过重置 Wi-Fi 或机械重试处理。"""
+
+
+class AuthenticationUnconfirmed(PortalError):
+    """门户已响应，但未明确拒绝账号；本轮不再向其他门户提交凭据。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,10 +239,16 @@ class NetworkClient:
             return
         if enabled and self._allow_direct_setup:
             route = self.route_factory()
+            # 两个会话都成功钉定后才发布，避免第二个失败后下轮复用半初始化的连接池。
+            direct = route.session(allow_private=False)
+            try:
+                portal = route.session(allow_private=True)
+            except (OSError, requests.RequestException):
+                direct.close()
+                raise
             self.direct_route = route
-            # 公共 Internet 不允许私网目标；校园门户使用另一个连接池。
-            self.session = route.session(allow_private=False)
-            self.portal_session = route.session(allow_private=True)
+            self.session = direct
+            self.portal_session = portal
         else:
             self.session = _new_session(trust_env=False)
             self.portal_session = self.portal_session or _new_session(trust_env=False)
@@ -269,6 +279,13 @@ class NetworkClient:
                     "direct",
                     route=self.direct_route,
                 )
+                # 精确指定出口时首次 DNS 随探针执行；全部失败仍属于直连初始化问题。
+                if (
+                    getattr(self.direct_route, "dns_unavailable", False) is True
+                    and not direct_report.setup_error
+                    and direct_report.status in (InternetStatus.BLOCKED, InternetStatus.UNKNOWN)
+                ):
+                    direct_report = replace(direct_report, setup_error="物理网卡直连 DNS 不可用")
         else:
             self._configure_direct(False)
 
@@ -302,79 +319,79 @@ class NetworkClient:
     def _login_dormitory(self, config: AppConfig) -> AuthEvidence:
         if self.portal_session is None:
             raise PortalUnavailable("校园认证会话尚未初始化")
-        response = self.portal_session.get(
-            DORMITORY_LOGIN_URL,
-            params={
-                "user_account": config.username,
-                "user_password": config.password,
-            },
-            timeout=(4, 10),
-            allow_redirects=False,
-        )
-        response.raise_for_status()
+        try:
+            response = self.portal_session.get(
+                DORMITORY_LOGIN_URL,
+                params={
+                    "user_account": config.username,
+                    "user_password": config.password,
+                },
+                timeout=(4, 10),
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            actual = urlsplit(response.url or DORMITORY_LOGIN_URL)
+        except (requests.RequestException, OSError, ValueError):
+            # 请求 URL 包含明文凭据，不能转发 requests 的原始异常。
+            raise PortalUnavailable("宿舍区门户请求失败") from None
         expected = urlsplit(DORMITORY_LOGIN_URL)
-        actual = urlsplit(response.url or DORMITORY_LOGIN_URL)
         if (actual.scheme, actual.netloc) != (expected.scheme, expected.netloc):
             raise PortalUnavailable("宿舍区认证响应来自非预期服务器")
         payload = _parse_jsonp_object(response.text)
-        message = str(payload.get("msg", "")).strip()
-        # result 是唯一成功依据；错误消息中出现“成功”不能覆盖失败字段。
+        # result 是唯一成功依据；不在错误或进度消息中回显门户返回的内容。
         if payload.get("result") not in (1, "1", True):
-            detail = message or "宿舍区认证未完成"
-            if _is_permanent_auth_rejection(detail):
-                raise AuthenticationRejected(detail)
-            raise PortalUnavailable(detail)
-        return AuthEvidence(AuthStatus.ACCEPTED, message or "宿舍区认证成功")
+            if _is_permanent_auth_rejection(str(payload.get("msg", ""))):
+                raise AuthenticationRejected("宿舍区认证被拒绝，请检查账号状态、密码及套餐")
+            raise AuthenticationUnconfirmed("宿舍区门户未明确接受或拒绝本次认证")
+        return AuthEvidence(AuthStatus.ACCEPTED, "宿舍区认证成功")
 
-    def _login_teaching(self, config: AppConfig) -> AuthEvidence:
+    def _login_teaching(
+        self,
+        config: AppConfig,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> AuthEvidence:
         try:
-            result = self._teaching_srun_client(config).login()
-        except (ConnectionError, requests.RequestException) as exc:
-            raise PortalUnavailable(f"教学 / 办公区门户不可用：{exc}") from exc
+            client = self._teaching_srun_client(config)
+            result = client.login(cancel_check=cancel_check) if cancel_check is not None else client.login()
+        except (ConnectionError, requests.RequestException):
+            raise PortalUnavailable("教学 / 办公区门户不可用") from None
         if not result.success:
             if result.rejected:
-                raise AuthenticationRejected(
-                    f"教学 / 办公区认证被拒绝：{result.message or '请检查账号和密码'}"
-                )
-            raise PortalUnavailable(
-                f"教学 / 办公区认证未完成：{result.message or '门户响应不完整'}"
-            )
+                raise AuthenticationRejected("教学 / 办公区认证被拒绝，请检查账号状态、密码及套餐")
+            raise AuthenticationUnconfirmed(f"教学 / 办公区认证未完成：{result.message}")
         return AuthEvidence(AuthStatus.ACCEPTED, result.message, result.client_ip)
 
     def send_login(
         self,
         config: AppConfig,
         progress_callback: ProgressCallback | None = None,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> AuthEvidence:
         zone = config.zone
-        if zone == ZONE_AUTO:
-            if progress_callback:
-                progress_callback("自动尝试：正在使用教学 / 办公区认证…")
-            try:
-                return self._login_teaching(config)
-            except AuthenticationRejected:
-                raise
-            except (PortalUnavailable, requests.RequestException) as teaching_error:
-                if progress_callback:
-                    progress_callback("教学 / 办公区门户不可用，改试宿舍区认证…")
-                try:
-                    return self._login_dormitory(config)
-                except AuthenticationRejected:
-                    raise
-                except (PortalUnavailable, requests.RequestException) as dormitory_error:
-                    raise PortalUnavailable(
-                        f"自动区域认证均未完成：教学 / 办公区：{teaching_error}；"
-                        f"宿舍区：{dormitory_error}"
-                    ) from dormitory_error
-
         if progress_callback:
             zone_name = "宿舍区" if zone == ZONE_DORMITORY else "教学 / 办公区"
-            progress_callback(f"正在使用{zone_name}认证…")
+            prefix = "自动尝试：" if zone == ZONE_AUTO else ""
+            progress_callback(f"{prefix}正在使用{zone_name}认证…")
+        check_login_cancelled(cancel_check)
         if zone == ZONE_DORMITORY:
             return self._login_dormitory(config)
-        if zone == ZONE_OFFICE:
-            return self._login_teaching(config)
-        raise PortalUnavailable("无法确定校园网区域")
+        if zone not in (ZONE_OFFICE, ZONE_AUTO):
+            raise PortalUnavailable("无法确定校园网区域")
+        try:
+            return self._login_teaching(config, cancel_check=cancel_check)
+        except (PortalUnavailable, requests.RequestException):
+            if zone != ZONE_AUTO:
+                raise
+
+        if progress_callback:
+            progress_callback("教学 / 办公区门户不可用，改试宿舍区认证…")
+        check_login_cancelled(cancel_check)
+        try:
+            return self._login_dormitory(config)
+        except (PortalUnavailable, requests.RequestException):
+            raise PortalUnavailable("教学 / 办公区和宿舍区门户均不可用") from None
 
     @staticmethod
     def _should_authenticate(result: ConnectionResult) -> bool:
@@ -406,36 +423,60 @@ class NetworkClient:
         progress_callback: ProgressCallback | None = None,
         *,
         include_system: bool = True,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> ConnectionResult:
+        """取消只阻止后续请求；已接受的认证仍保留证据，不把过期复查报告为恢复。"""
+        def cancelled() -> bool:
+            return cancel_check is not None and cancel_check()
+
+        if cancelled():
+            return ConnectionResult(InternetStatus.UNKNOWN, "本轮网络检查已取消")
         current = self.check_connection(config, include_system=include_system)
         if not self._should_authenticate(current):
             return current
 
         try:
-            evidence = self.send_login(config, progress_callback)
+            check_login_cancelled(cancel_check)
+            if cancel_check is None:
+                evidence = self.send_login(config, progress_callback)
+            else:
+                evidence = self.send_login(config, progress_callback, cancel_check=cancel_check)
+        except LoginCancelled as exc:
+            return replace(current, message=str(exc))
         except AuthenticationRejected as exc:
             return replace(
                 current,
                 message=str(exc),
                 auth_status=AuthStatus.REJECTED,
             )
-        except (PortalUnavailable, requests.RequestException) as exc:
+        except (AuthenticationUnconfirmed, PortalUnavailable) as exc:
             return replace(
                 current,
                 message=f"校园认证未完成：{exc}",
                 auth_status=AuthStatus.UNKNOWN,
             )
+        except requests.RequestException:
+            return replace(current, message="校园认证请求失败", auth_status=AuthStatus.UNKNOWN)
 
-        if progress_callback:
-            progress_callback(f"{evidence.message}，正在严格验证公共互联网…")
         latest = replace(
             current,
             auth_status=AuthStatus.ACCEPTED,
             auth_client_ip=evidence.client_ip,
         )
+        cancelled_message = "校园认证已接受，已取消后续公网复查"
+        if cancelled():
+            return replace(latest, message=cancelled_message)
+        if progress_callback:
+            progress_callback(f"{evidence.message}，正在严格验证公共互联网…")
         for attempt, delay in enumerate(self.verify_delays, start=1):
+            if cancelled():
+                return replace(latest, message=cancelled_message)
             self.sleeper(delay)
+            if cancelled():
+                return replace(latest, message=cancelled_message)
             verified = self.check_connection(config, include_system=include_system)
+            if cancelled():
+                return replace(latest, message=cancelled_message)
             latest = replace(
                 verified,
                 auth_status=AuthStatus.ACCEPTED,

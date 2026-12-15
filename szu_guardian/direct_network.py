@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 
 import requests
@@ -44,6 +45,11 @@ def is_campus_ipv4(address: str) -> bool:
     return parsed.version == 4 and any(
         parsed in network for network in PREFERRED_CAMPUS_NETWORK
     )
+
+
+# 掉线时系统可能仍保留多块网卡的解析器，不能让等待时间随服务器个数增长。
+DNS_SERVER_TIMEOUT = 0.5
+DNS_LOOKUP_TIMEOUT = 2.0
 DIRECT_DNS_SERVERS = (
     "192.168.247.6",
     "223.5.5.5",
@@ -99,6 +105,8 @@ def _valid_source_ipv4(address: str) -> bool:
     return (
         parsed.version == 4
         and parsed.is_private
+        and not parsed.is_unspecified
+        and not parsed.is_reserved
         and not parsed.is_loopback
         and not parsed.is_link_local
         and parsed not in FAKE_IP_NETWORK
@@ -424,7 +432,9 @@ def _pin_value(
             return None
         return (socket.IPPROTO_IP, IP_UNICAST_IF, socket.ntohl(if_index))
     if interface:
-        return (socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(interface))
+        index = socket.if_nametoindex(interface)
+        if index:
+            return (socket.IPPROTO_IP, IP_BOUND_IF, index)
     return None
 
 
@@ -482,10 +492,11 @@ def query_a_record(
     hostname: str,
     dns_server: str,
     source_ip: str,
-    timeout: float = 2.0,
+    timeout: float = DNS_SERVER_TIMEOUT,
     interface: str = "",
     if_index: int = 0,
 ) -> list[str]:
+    deadline = time.monotonic() + timeout
     transaction_id = secrets.randbits(16)
     labels = hostname.rstrip(".").split(".")
     question_name = b"".join(
@@ -500,12 +511,14 @@ def query_a_record(
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.settimeout(timeout)
         sock.bind((source_ip, 0))
         _pin_socket(sock, interface, if_index)
-        # connected UDP 只接收指定 DNS 服务器发来的数据报。
+        # connected UDP 只接收指定 DNS 服务器发来的数据报；收发共用同一预算。
+        sock.settimeout(max(0.0, deadline - time.monotonic()))
         sock.connect((dns_server, 53))
+        sock.settimeout(max(0.0, deadline - time.monotonic()))
         sock.send(packet)
+        sock.settimeout(max(0.0, deadline - time.monotonic()))
         response = sock.recv(4096)
     finally:
         sock.close()
@@ -585,15 +598,21 @@ class DirectConnectionMixin:
         except (OSError, DirectNetworkError) as exc:
             raise NewConnectionError(self, f"直连解析失败：{exc}") from exc
 
+        # 解析到多个地址时共用本次 TCP 连接预算，不能让坏网线按地址数放大等待。
+        deadline = time.monotonic() + self.timeout if isinstance(self.timeout, (int, float)) else None
         errors: list[str] = []
         for address in addresses:
             if not _valid_target_ipv4(address, allow_private=self.allow_private):
                 errors.append(f"拒绝目标 {address}")
                 continue
+            remaining = self.timeout if deadline is None else deadline - time.monotonic()
+            if deadline is not None and remaining <= 0:
+                errors.append("TCP 连接超时")
+                break
             try:
                 return create_connection(
                     (address, self.port),
-                    timeout=self.timeout,
+                    timeout=remaining,
                     source_address=self.source_address,
                     socket_options=self.socket_options,
                 )
@@ -707,58 +726,55 @@ class DirectRoute:
     interface: str = ""
     if_index: int = 0
     _cache: dict[str, list[str]] = field(default_factory=dict)
+    _dns_failed: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def dns_unavailable(self) -> bool:
+        """已实际尝试解析但这条路由没有一次成功，不能借自动回退向另一门户提交。"""
+        return self._dns_failed and not self._cache
 
     @classmethod
-    def discover(cls, interface: str = "") -> "DirectRoute":
-        """挑选可钉定的物理网卡。
-
-        interface 非空时只允许该接口——链路状态机在「有线修复失败、已切到
-        Wi-Fi」后用它把后续所有检测和认证钉定在 Wi-Fi 上，不会因为坏掉的
-        有线接口还挂着旧 IP 而被优先选中。
-        """
+    def discover(cls, interface: str = "", source_ip: str = "") -> "DirectRoute":
+        """非空的接口和源地址都是硬约束；不允许 DHCP 变更后悄悄换出口。"""
         try:
-            adapter_configs = discover_adapter_configs()
+            configs = discover_adapter_configs()
         except (OSError, subprocess.SubprocessError) as exc:
             raise DirectNetworkError(f"无法枚举物理网卡：{exc}") from exc
 
-        if interface:
-            adapter_configs = [
-                config for config in adapter_configs if config.interface == interface
-            ]
-            if not adapter_configs:
-                raise DirectNetworkError(
-                    f"接口 {interface} 当前没有可用的 IPv4，无法作为直连出口"
-                )
-        wifi_device = "" if sys.platform == "win32" else macos_wifi_device()
-        adapter_configs.sort(
-            key=lambda config: _adapter_preference(config, wifi_device)
-        )
-        routes = [
-            cls(
+        # 系统枚举已按校园有线 / 无线排序；过滤保留该顺序，不重复调用 networksetup。
+        candidates = [
+            config for config in configs
+            if (not interface or config.interface == interface)
+            and (not source_ip or config.source_ip == source_ip)
+            and _valid_source_ipv4(config.source_ip)
+        ]
+        if not candidates:
+            if interface or source_ip:
+                raise DirectNetworkError(f"指定的直连接口或 IPv4 已不可用：{interface} {source_ip}")
+            raise DirectNetworkError(
+                "未找到可钉定的校园网物理网卡；请确认已连接校园有线网络或 SZU_WLAN"
+            )
+        # 保留同网段候选的原有顺序，自动选择仍优先校园地址。
+        candidates.sort(key=lambda item: not is_campus_ipv4(item.source_ip))
+        errors: list[str] = []
+        for config in candidates:
+            route = cls(
                 config.source_ip,
                 _merge_dns_servers(config.dns_servers, DIRECT_DNS_SERVERS),
                 config.interface,
                 config.if_index,
             )
-            for config in adapter_configs
-        ]
-        if not routes:
-            raise DirectNetworkError(
-                "未找到可钉定的校园网物理网卡；请确认已连接校园有线网络或 SZU_WLAN"
-            )
-
-        errors: list[str] = []
-        for route in routes:
             try:
                 if _pin_value(route.interface, route.if_index) is None:
                     raise DirectNetworkError("接口索引不可用")
-                route.resolve("net.szu.edu.cn")
+                # 精确选择的链路交给公网检查做首次 DNS，不以能否解析门户代替公网检测。
+                # 自动选择仍以门户 DNS 筛选可用出口，并复用本次解析结果。
+                if not (interface and source_ip):
+                    route.resolve("net.szu.edu.cn")
                 return route
-            except (OSError, DirectNetworkError) as exc:
+            except OSError as exc:
                 errors.append(f"{route.interface}: {exc}")
-        raise DirectNetworkError(
-            "无法通过物理网卡进行直连 DNS 查询（" + "；".join(errors) + "）"
-        )
+        raise DirectNetworkError("无法建立物理网卡直连（" + "；".join(errors) + "）")
 
     def resolve(self, hostname: str) -> list[str]:
         hostname = hostname.rstrip(".").lower()
@@ -771,12 +787,17 @@ class DirectRoute:
             return self._cache[hostname]
 
         errors: list[str] = []
+        deadline = time.monotonic() + DNS_LOOKUP_TIMEOUT
         for server in self.dns_servers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 addresses = query_a_record(
                     hostname,
                     server,
                     self.source_ip,
+                    timeout=min(DNS_SERVER_TIMEOUT, remaining),
                     interface=self.interface,
                     if_index=self.if_index,
                 )
@@ -785,6 +806,7 @@ class DirectRoute:
                     return addresses
             except (OSError, DirectNetworkError) as exc:
                 errors.append(type(exc).__name__)
+        self._dns_failed = True
         detail = "/".join(errors) or "无属于查询名的 A 记录"
         raise DirectNetworkError(f"无法直连解析 {hostname}（{detail}）")
 

@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from szu_guardian.startup import (
     LAUNCH_AGENT_LABEL,
@@ -17,6 +17,15 @@ from szu_guardian.startup import (
 
 
 class LaunchAgentTests(unittest.TestCase):
+    def setUp(self):
+        for stub in (
+            patch.object(sys, "platform", "darwin"),
+            patch("szu_guardian.startup._launchctl"),
+            patch("szu_guardian.startup.os.getuid", return_value=501, create=True),
+        ):
+            stub.start()
+            self.addCleanup(stub.stop)
+
     def test_built_agent_points_at_entrypoint_and_runs_at_login(self):
         agent = build_launch_agent(["/usr/bin/true", "--autostart"])
 
@@ -97,22 +106,16 @@ class WindowsStartupTests(unittest.TestCase):
         self.assertIn("python.exe", command)
         self.assertNotIn("pythonw.exe", command)
 
-    @unittest.skipUnless(sys.platform == "win32", "winreg 仅 Windows")
     def test_registry_roundtrip(self):
-        from szu_guardian.startup import set_autostart as set_auto
-
-        set_auto(True)
-        try:
-            import winreg
-
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-            ) as key:
-                value, _ = winreg.QueryValueEx(key, WINDOWS_VALUE_NAME)
-            self.assertTrue(value)
-        finally:
-            set_auto(False)
+        registry = MagicMock()
+        key = registry.CreateKeyEx.return_value.__enter__.return_value
+        with patch.dict(sys.modules, winreg=registry), patch.object(sys, "platform", "win32"):
+            set_autostart(True)
+            registry.SetValueEx.assert_called_once_with(
+                key, WINDOWS_VALUE_NAME, 0, registry.REG_SZ, _windows_startup_command()
+            )
+            set_autostart(False)
+            registry.DeleteValue.assert_called_once_with(key, WINDOWS_VALUE_NAME)
 
 
 if __name__ == "__main__":

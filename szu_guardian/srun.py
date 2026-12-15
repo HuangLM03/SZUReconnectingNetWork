@@ -10,10 +10,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import requests
@@ -123,6 +124,15 @@ def _parse_jsonp(text: str, expected_callback: str = "_") -> dict[str, Any]:
     return payload
 
 
+class LoginCancelled(Exception):
+    """调用方撤销本轮认证，不可当作门户故障触发其他协议。"""
+
+
+def check_login_cancelled(cancel_check: Callable[[], bool] | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise LoginCancelled("本轮校园认证已取消")
+
+
 @dataclass(frozen=True, slots=True)
 class SrunLoginResult:
     success: bool
@@ -137,36 +147,63 @@ _TRANSIENT_AUTH_FAILURES = (
     "超时",
     "temporarily unavailable",
     "server busy",
-    "bas respond",
 )
 _PERMANENT_AUTH_FAILURES = (
-    "authentication fail",
     "wrong password",
+    "incorrect password",
     "invalid password",
+    "bad password",
     "password error",
+    "password incorrect",
+    "password wrong",
+    "password expired",
+    "invalid credentials",
+    "invalid username or password",
+    "incorrect username or password",
     "user not found",
+    "account not found",
+    "user does not exist",
+    "account does not exist",
     "account disabled",
     "account locked",
-    "forbidden",
-    "denied",
-    "密码",
+    "account expired",
+    "user locked",
+    "user disabled",
+    "密码错误",
+    "密码不正确",
+    "密码有误",
+    "密码过期",
+    "密码已过期",
     "账号不存在",
     "用户不存在",
+    "账号锁定",
     "账号已锁定",
+    "账号被锁定",
     "账号已禁用",
+    "账号已过期",
     "欠费",
     "余额不足",
     "流量用尽",
-    "套餐",
+    "套餐到期",
+    "套餐已过期",
 )
 
 
 def _is_permanent_auth_rejection(message: str) -> bool:
-    """BAS/服务器超时不是账号拒绝，未知协议错误也不能冒充实锤。"""
-    normalized = message.strip().casefold()
+    """只有明确的账号或凭据错误才拒绝；单独的 Authentication failed 不提供原因。"""
+    normalized = message.strip().casefold().replace("_", " ").replace(" is ", " ")
+    normalized = normalized.replace("帐号", "账号").replace("账户", "账号")
     if any(marker in normalized for marker in _TRANSIENT_AUTH_FAILURES):
         return False
     return any(marker in normalized for marker in _PERMANENT_AUTH_FAILURES)
+
+
+def _login_failure(payload: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
+    # 门户可能把账号、查询串或认证材料原样带回，错误只输出本地生成的说明。
+    message = " ".join(str(payload.get(key) or "") for key in ("error_msg", "error", "res"))
+    if _is_permanent_auth_rejection(message):
+        return SrunLoginResult(False, "请检查账号状态、密码及套餐", client_ip, rejected=True)
+    return SrunLoginResult(False, "认证服务器未明确接受或拒绝本次认证", client_ip)
 
 
 class SrunClient:
@@ -200,15 +237,19 @@ class SrunClient:
             raise ConnectionError("认证响应来自非预期服务器")
 
     def _get_jsonp(self, path: str, params: dict[str, str]) -> dict[str, Any]:
-        response = self.session.get(
-            f"{self.base_url}{path}",
-            params=params,
-            timeout=(4, 10),
-            verify=True,
-            allow_redirects=False,
-        )
-        response.raise_for_status()
-        self._validate_origin(response)
+        try:
+            response = self.session.get(
+                f"{self.base_url}{path}",
+                params=params,
+                timeout=(4, 10),
+                verify=True,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            self._validate_origin(response)
+        except (requests.RequestException, OSError, ValueError):
+            # requests 的异常文本可能包含完整的认证 URL。
+            raise ConnectionError("校园认证请求失败或响应来源不符") from None
         return _parse_jsonp(response.text, expected_callback="_")
 
     def discover_ac_id(self) -> str:
@@ -227,8 +268,8 @@ class SrunClient:
                 if match:
                     return match.group(1)
                 errors.append(f"{path} 未包含 ac_id")
-            except (ConnectionError, requests.RequestException) as exc:
-                errors.append(f"{path}: {exc}")
+            except (requests.RequestException, OSError, ValueError):
+                errors.append(f"{path} 无法取得可信响应")
         raise ConnectionError(
             "无法从校园门户确定 ac_id，未使用未经证实的默认值（"
             + "；".join(errors)
@@ -256,8 +297,10 @@ class SrunClient:
             return False
         return None
 
-    def login(self) -> SrunLoginResult:
+    def login(self, *, cancel_check: Callable[[], bool] | None = None) -> SrunLoginResult:
+        check_login_cancelled(cancel_check)
         ac_id = self.discover_ac_id()
+        check_login_cancelled(cancel_check)
         challenge_data = self._get_jsonp(
             "/cgi-bin/get_challenge",
             {"callback": "_", "username": self.username, "ip": ""},
@@ -265,23 +308,18 @@ class SrunClient:
         challenge_error = str(challenge_data.get("error") or "").strip().lower()
         challenge_res = str(challenge_data.get("res") or "").strip().lower()
         if challenge_error != "ok" or challenge_res not in ("", "ok"):
-            message = str(
-                challenge_data.get("error_msg")
-                or challenge_data.get("error")
-                or "获取认证挑战失败"
-            )
-            return SrunLoginResult(False, message)
+            return _login_failure(challenge_data)
 
-        challenge = str(challenge_data.get("challenge", ""))
-        client_ip = str(challenge_data.get("client_ip", ""))
+        challenge = str(challenge_data.get("challenge") or "")
+        client_ip = str(challenge_data.get("client_ip") or "")
         if not challenge or not client_ip:
             return SrunLoginResult(False, "认证服务器未返回 challenge 或客户端 IP")
+        try:
+            ipaddress.IPv4Address(client_ip)
+        except ValueError:
+            return SrunLoginResult(False, "认证服务器返回了无效的客户端 IP")
         if self.expected_client_ip and client_ip != self.expected_client_ip:
-            return SrunLoginResult(
-                False,
-                f"认证服务器识别的客户端 IP 为 {client_ip}，"
-                f"与当前直连接口 {self.expected_client_ip} 不一致",
-            )
+            return SrunLoginResult(False, "认证服务器识别的客户端 IP 与当前直连接口不一致")
 
         password_md5 = hmac_md5(self.password, challenge)
         info_json = json.dumps(
@@ -310,6 +348,8 @@ class SrunClient:
         )
         checksum = hashlib.sha1(checksum_source.encode("utf-8")).hexdigest()
 
+        # 获取挑战期间接口、源地址或本轮任务都可能已改变，提交凭据前最后复核。
+        check_login_cancelled(cancel_check)
         portal_data = self._get_jsonp(
             "/cgi-bin/srun_portal",
             {
@@ -339,15 +379,4 @@ class SrunClient:
         if success:
             return SrunLoginResult(True, "教学 / 办公区认证成功", client_ip)
 
-        message = str(
-            portal_data.get("error_msg")
-            or portal_data.get("error")
-            or portal_data.get("res")
-            or "认证失败"
-        )
-        return SrunLoginResult(
-            False,
-            message,
-            client_ip,
-            rejected=_is_permanent_auth_rejection(message),
-        )
+        return _login_failure(portal_data, client_ip)
